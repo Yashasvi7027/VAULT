@@ -1,0 +1,57 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --vault-navy: #0f2547;
+    --vault-navy-hover: #173564;
+    --vault-blue: #2563eb;
+    --vault-soft-blue: #ebf3fe;
+    --vault-bg: #f8fafc;
+    --vault-green: #15803d;
+    --vault-charcoal: #1e293b;
+    --vault-red: #b91c1c;
+  }
+
+  html {
+    font-size: 16px;
+    color: var(--vault-charcoal);
+    background-color: var(--vault-bg);
+  }
+
+  html.vault-large-text {
+    font-size: 19px;
+  }
+
+  *:focus-visible {
+    outline: 3px solid #2563eb;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+.vault-skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 100;
+  background: #0f2547;
+  color: #ffffff;
+  padding: 0.875rem 1.25rem;
+  font-weight: 700;
+  border-radius: 0.5rem;
+}
+
+.vault-skip-link:focus {
+  left: 1rem;
+  top: 1rem;
+}

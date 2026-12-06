@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { AlertCircle, ArrowRight, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
+import { useAuth } from '../context/vaultHooks';
 
 export function RegisterPage() {
   const { register, isConfigured } = useAuth();

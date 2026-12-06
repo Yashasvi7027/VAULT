@@ -79,6 +79,9 @@ export async function createVaultKeyBundle(
       keyDerivationSalt: bytesToBase64(salt),
       keyDerivationParameters: kdfParams,
       encryptionVersion: ENCRYPTION_VERSION,
+      metadataVersion: 1,
+      baseRemoteVersion: 0,
+      conflictRemoteMetadata: null,
       createdAt: now,
       updatedAt: now,
       syncStatus: 'pending',
@@ -201,6 +204,12 @@ export async function rewrapVaultKey(
       keyWrapNonce: wrapped.nonce,
       keyDerivationSalt: bytesToBase64(newSalt),
       keyDerivationParameters: newKdfParams,
+      metadataVersion: (currentMetadata.metadataVersion ?? 1) + 1,
+      baseRemoteVersion:
+        currentMetadata.baseRemoteVersion ??
+        currentMetadata.metadataVersion ??
+        1,
+      conflictRemoteMetadata: null,
       updatedAt: new Date().toISOString(),
       syncStatus: 'pending',
     };

@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -19,6 +17,7 @@ import {
   unlockVaultKey,
 } from '../crypto/vaultCrypto';
 import {
+  commitIndependentSetupMerge,
   createDefaultPreferences,
   getActiveOrConflictedEntriesForUser,
   getOrCreateDeviceState,
@@ -30,15 +29,21 @@ import {
   saveLocalEncryptedEntryAndQueue,
   saveUserPreferences,
   vaultDb,
+  type PreparedIndependentMergeEntry,
 } from '../db/vaultDb';
 import { getSupabaseClient } from '../lib/supabase';
 import {
   createSupabaseCloudAdapter,
+  isCloudAuthorizationError,
+  isDeviceRevokedError,
   mapRemoteDeviceToLocal,
   mapRemoteMetadataToLocal,
   resolveEntryConflict,
   runCloudSync,
+  toConflictMetadataSnapshot,
   type CloudVaultAdapter,
+  type DeviceAuthContext,
+  type SyncRunResult,
 } from '../sync/syncEngine';
 import type {
   CredentialPayload,
@@ -51,70 +56,15 @@ import type {
   UserPreferences,
   VaultMetadataRecord,
 } from '../types/vault';
-import { useAccessibility } from './AccessibilityContext';
-import { useAuth } from './AuthContext';
-
-export interface NewCredentialInput {
-  title: string;
-  url: string;
-  username: string;
-  password: string;
-  category: CredentialPayload['category'];
-  notes: string;
-}
-
-interface VaultContextValue {
-  vaultMetadata: VaultMetadataRecord | null;
-  hasVaultSetup: boolean;
-  checkingMetadata: boolean;
-  isUnlocked: boolean;
-  isOnline: boolean;
-  isSyncing: boolean;
-  syncStatus: SyncStatus;
-  pendingSyncCount: number;
-  conflictCount: number;
-  lastSyncedAt: string | null;
-  lastSyncError: string | null;
-  deviceIdentifier: string | null;
-  deviceName: string | null;
-  credentials: DecryptedCredential[];
-  conflictCredentials: DecryptedCredential[];
-  syncQueueItems: SyncQueueItem[];
-  preferences: UserPreferences;
-  lockReason: string | null;
-  setupMasterPassword: (masterPassword: string) => Promise<void>;
-  unlockVault: (masterPassword: string) => Promise<void>;
-  lockVault: (reason?: string) => void;
-  verifyMasterPassword: (masterPassword: string) => Promise<boolean>;
-  changeMasterPassword: (
-    currentMasterPassword: string,
-    newMasterPassword: string
-  ) => Promise<void>;
-  addCredential: (input: NewCredentialInput) => Promise<DecryptedCredential>;
-  updateCredential: (
-    id: string,
-    input: NewCredentialInput
-  ) => Promise<DecryptedCredential>;
-  deleteCredential: (id: string) => Promise<void>;
-  recordCredentialAccess: (id: string) => Promise<void>;
-  resolveConflict: (
-    id: string,
-    strategy: 'keep-local' | 'keep-remote' | 'keep-both'
-  ) => Promise<void>;
-  syncNow: () => Promise<void>;
-  updatePreferences: (patch: Partial<UserPreferences>) => Promise<void>;
-  exportEncryptedBackup: (
-    masterPassword: string
-  ) => Promise<EncryptedBackupFile>;
-  importEncryptedBackup: (
-    rawBackupJson: string,
-    backupMasterPassword: string
-  ) => Promise<{ restoredCount: number; skippedDuplicates: number }>;
-  fetchConnectedDevices: () => Promise<DeviceSyncRecord[]>;
-  revokeConnectedDevice: (deviceId: string) => Promise<void>;
-}
-
-const VaultContext = createContext<VaultContextValue | null>(null);
+import {
+  useAccessibility,
+  useAuth,
+  VaultReactContext,
+  type BackupRestorePreview,
+  type BackupRestorePreviewItem,
+  type NewCredentialInput,
+  type VaultContextValue,
+} from './vaultHooks';
 
 export function VaultProvider({
   children,
@@ -129,6 +79,7 @@ export function VaultProvider({
   const vaultKeyRef = useRef<CryptoKey | null>(null);
   const isSyncingRef = useRef(false);
   const wasSyncReadyRef = useRef(false);
+  const initializedUserIdRef = useRef<string | null>(null);
 
   const [vaultMetadata, setVaultMetadata] =
     useState<VaultMetadataRecord | null>(null);
@@ -175,6 +126,37 @@ export function VaultProvider({
       }
     },
     [announce]
+  );
+
+  const getDeviceAuthForUser = useCallback(
+    async (targetUserId: string): Promise<DeviceAuthContext> => {
+      const device = await getOrCreateDeviceState(vaultDb, targetUserId);
+      setDeviceIdentifier(device.deviceIdentifier);
+      setDeviceName(device.deviceName);
+      return {
+        deviceIdentifier: device.deviceIdentifier,
+        deviceToken: device.deviceSecret ?? '',
+        deviceName: device.deviceName,
+      };
+    },
+    []
+  );
+
+  const handleDeviceRevoked = useCallback(
+    async (targetUserId: string, reason?: string) => {
+      const msg =
+        reason &&
+        !reason.toUpperCase().includes('DEVICE_REVOKED') &&
+        !reason.toUpperCase().includes('DEVICE_AUTH_INVALID')
+          ? reason
+          : 'This device was removed from your trusted devices list. Please sign in again to re-authorize.';
+      lockVault(msg);
+      await vaultDb.deviceState.delete(targetUserId);
+      setDeviceIdentifier(null);
+      setDeviceName(null);
+      await logout(msg);
+    },
+    [lockVault, logout]
   );
 
   // Decrypt all active local entries and any conflicted tombstones using in-memory VEK
@@ -296,12 +278,18 @@ export function VaultProvider({
       setPendingSyncCount(pending);
       setConflictCount(conflicts);
 
-      if (conflicts > 0) setSyncStatus('conflict');
-      else if (!navigator.onLine) setSyncStatus('offline');
-      else if (queueItems.some((q) => Boolean(q.lastError)))
+      const currentMeta = await vaultDb.vaultMetadata.get(userId);
+      if (conflicts > 0 || currentMeta?.syncStatus === 'conflict') {
+        setSyncStatus('conflict');
+      } else if (!navigator.onLine) {
+        setSyncStatus('offline');
+      } else if (queueItems.some((q) => Boolean(q.lastError))) {
         setSyncStatus('failed');
-      else if (pending > 0) setSyncStatus('pending');
-      else setSyncStatus('synced');
+      } else if (pending > 0 || currentMeta?.syncStatus === 'pending') {
+        setSyncStatus('pending');
+      } else {
+        setSyncStatus('synced');
+      }
     },
     []
   );
@@ -321,12 +309,15 @@ export function VaultProvider({
     };
   }, []);
 
+  const userId = user?.id ?? null;
+
   // Load user metadata, device state, and preferences when user changes
   useEffect(() => {
     let cancelled = false;
 
     async function initUserVaultState() {
-      if (!user) {
+      if (!userId) {
+        initializedUserIdRef.current = null;
         vaultKeyRef.current = null;
         setVaultMetadata(null);
         setIsUnlocked(false);
@@ -341,16 +332,21 @@ export function VaultProvider({
         return;
       }
 
-      setCheckingMetadata(true);
+      const isNewUser = initializedUserIdRef.current !== userId;
+      if (isNewUser) {
+        setCheckingMetadata(true);
+      }
+
       try {
         const [device, prefs, localMeta, pending] = await Promise.all([
-          getOrCreateDeviceState(vaultDb, user.id),
-          getUserPreferences(vaultDb, user.id),
-          vaultDb.vaultMetadata.get(user.id),
-          getPendingSyncCount(vaultDb, user.id),
+          getOrCreateDeviceState(vaultDb, userId),
+          getUserPreferences(vaultDb, userId),
+          vaultDb.vaultMetadata.get(userId),
+          getPendingSyncCount(vaultDb, userId),
         ]);
 
         if (cancelled) return;
+        initializedUserIdRef.current = userId;
         setDeviceIdentifier(device.deviceIdentifier);
         setDeviceName(device.deviceName);
         setLastSyncedAt(device.lastSyncedAt);
@@ -360,10 +356,19 @@ export function VaultProvider({
         setLargeText(prefs.largeTextMode);
         setVoiceGuidance(prefs.voiceEnabled);
 
+        const deviceAuth: DeviceAuthContext = {
+          deviceIdentifier: device.deviceIdentifier,
+          deviceToken: device.deviceSecret ?? '',
+          deviceName: device.deviceName,
+        };
+
         if (localMeta) {
           setVaultMetadata(localMeta);
         } else if (cloudAdapter && navigator.onLine) {
-          const remoteMeta = await cloudAdapter.fetchVaultMetadata(user.id);
+          const remoteMeta = await cloudAdapter.fetchVaultMetadata(
+            userId,
+            deviceAuth
+          );
           if (!cancelled && remoteMeta) {
             const mapped = mapRemoteMetadataToLocal(remoteMeta);
             await vaultDb.vaultMetadata.put(mapped);
@@ -374,8 +379,11 @@ export function VaultProvider({
         } else {
           setVaultMetadata(null);
         }
-      } catch {
-        // Keep existing local state on transient network failures
+      } catch (err) {
+        if (!cancelled && isDeviceRevokedError(err)) {
+          await handleDeviceRevoked(userId);
+        }
+        // Otherwise keep existing local state on transient network failures
       } finally {
         if (!cancelled) {
           setCheckingMetadata(false);
@@ -387,18 +395,29 @@ export function VaultProvider({
     return () => {
       cancelled = true;
     };
-  }, [user, cloudAdapter, setLargeText, setVoiceGuidance]);
+  }, [
+    userId,
+    cloudAdapter,
+    setLargeText,
+    setVoiceGuidance,
+    handleDeviceRevoked,
+  ]);
 
-  const syncNow = useCallback(async () => {
-    if (!user || isSyncingRef.current) return;
+  const executeCloudSync = useCallback(async (): Promise<{
+    status: 'skipped' | 'offline' | 'completed';
+    result?: SyncRunResult;
+  }> => {
+    if (!user || isSyncingRef.current) {
+      return { status: 'skipped' };
+    }
     if (!isOnline) {
       setSyncStatus('offline');
-      return;
+      return { status: 'offline' };
     }
     if (!cloudAdapter) {
       const pending = await getPendingSyncCount(vaultDb, user.id);
       setSyncStatus(pending > 0 ? 'pending' : 'offline');
-      return;
+      return { status: 'offline' };
     }
 
     isSyncingRef.current = true;
@@ -412,12 +431,8 @@ export function VaultProvider({
       );
 
       if (result.deviceRevoked) {
-        lockVault(
-          result.errorMessage ??
-            'This device was removed from your trusted devices.'
-        );
-        await logout();
-        return;
+        await handleDeviceRevoked(user.id, result.errorMessage ?? undefined);
+        return { status: 'completed', result };
       }
 
       const queueItems = await getSyncQueueForUser(vaultDb, user.id);
@@ -444,7 +459,14 @@ export function VaultProvider({
           `${result.conflictCount} password entry has a change from another device that needs your review.`,
           { tone: 'info' }
         );
+      } else if (result.metadataConflict) {
+        announce(
+          'Your vault key settings have a conflict from another device that needs your review.',
+          { tone: 'info' }
+        );
       }
+
+      return { status: 'completed', result };
     } finally {
       isSyncingRef.current = false;
       setIsSyncing(false);
@@ -453,11 +475,14 @@ export function VaultProvider({
     user,
     isOnline,
     cloudAdapter,
-    lockVault,
-    logout,
+    handleDeviceRevoked,
     reloadDecryptedCredentials,
     announce,
   ]);
+
+  const syncNow = useCallback(async () => {
+    await executeCloudSync();
+  }, [executeCloudSync]);
 
   // Automatically sync once when transitioning to online + unlocked + authenticated
   useEffect(() => {
@@ -518,28 +543,75 @@ export function VaultProvider({
       );
 
       await vaultDb.vaultMetadata.put(metadata);
-      vaultKeyRef.current = vaultKey;
-      setVaultMetadata(metadata);
-      setIsUnlocked(true);
-      setLockReason(null);
+      let finalMeta = metadata;
 
       if (cloudAdapter && isOnline) {
         try {
-          const saved = await cloudAdapter.upsertVaultMetadata(metadata);
-          const syncedMeta = mapRemoteMetadataToLocal(saved);
-          await vaultDb.vaultMetadata.put(syncedMeta);
-          setVaultMetadata(syncedMeta);
-        } catch {
+          const deviceAuth = await getDeviceAuthForUser(user.id);
+          const upsertRes = await cloudAdapter.upsertVaultMetadata(
+            metadata,
+            deviceAuth
+          );
+          if (upsertRes.status === 'synced') {
+            finalMeta = mapRemoteMetadataToLocal(upsertRes.metadata);
+            await vaultDb.vaultMetadata.put(finalMeta);
+            setSyncStatus('synced');
+            setLastSyncError(null);
+          } else {
+            finalMeta = {
+              ...metadata,
+              syncStatus: 'conflict',
+              conflictRemoteMetadata: toConflictMetadataSnapshot(
+                upsertRes.metadata
+              ),
+            };
+            await vaultDb.vaultMetadata.put(finalMeta);
+            setSyncStatus('conflict');
+            setLastSyncError(
+              'Another device already initialized a cloud vault with a different encryption key. Visit Sync Status to safely merge or back up your passwords.'
+            );
+          }
+        } catch (err) {
+          if (isDeviceRevokedError(err)) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (isCloudAuthorizationError(err)) {
+            setSyncStatus('failed');
+            setLastSyncError(
+              'Device authorization failed while saving your vault setup.'
+            );
+            throw new Error(
+              'Could not verify device authorization with the cloud server. Please sign in again and try again.'
+            );
+          }
           setSyncStatus('pending');
         }
+      } else {
+        setSyncStatus(isOnline ? 'pending' : 'offline');
       }
+
+      vaultKeyRef.current = vaultKey;
+      setVaultMetadata(finalMeta);
+      setIsUnlocked(true);
+      setLockReason(null);
 
       await reloadDecryptedCredentials(user.id, vaultKey);
       announce('Your VAULT master key has been created and your vault is open.', {
         tone: 'success',
       });
     },
-    [user, cloudAdapter, isOnline, reloadDecryptedCredentials, announce]
+    [
+      user,
+      cloudAdapter,
+      isOnline,
+      getDeviceAuthForUser,
+      handleDeviceRevoked,
+      reloadDecryptedCredentials,
+      announce,
+    ]
   );
 
   const unlockVault = useCallback(
@@ -551,19 +623,58 @@ export function VaultProvider({
       let meta = await vaultDb.vaultMetadata.get(user.id);
       if (cloudAdapter && isOnline) {
         try {
-          const remoteMeta = await cloudAdapter.fetchVaultMetadata(user.id);
+          const deviceAuth = await getDeviceAuthForUser(user.id);
+          const remoteMeta = await cloudAdapter.fetchVaultMetadata(
+            user.id,
+            deviceAuth
+          );
           if (remoteMeta) {
             const mapped = mapRemoteMetadataToLocal(remoteMeta);
-            if (
-              !meta ||
-              Date.parse(mapped.updatedAt) >= Date.parse(meta.updatedAt)
+            if (!meta) {
+              await vaultDb.vaultMetadata.put(mapped);
+              meta = mapped;
+            } else if (
+              meta.syncStatus === 'pending' ||
+              meta.syncStatus === 'conflict'
             ) {
+              // Never overwrite pending local metadata; flag conflict if cloud version diverged
+              if (
+                (remoteMeta.metadata_version ?? 1) !==
+                (meta.baseRemoteVersion ?? 0)
+              ) {
+                meta = {
+                  ...meta,
+                  syncStatus: 'conflict',
+                  conflictRemoteMetadata:
+                    toConflictMetadataSnapshot(remoteMeta),
+                };
+                await vaultDb.vaultMetadata.put(meta);
+              }
+            } else if (
+              (remoteMeta.metadata_version ?? 1) > (meta.metadataVersion ?? 0)
+            ) {
+              // Authoritative ordering by metadata_version only (never updated_at)
               await vaultDb.vaultMetadata.put(mapped);
               meta = mapped;
             }
           }
-        } catch {
-          // Fall back to local IndexedDB metadata for offline unlock
+        } catch (err) {
+          if (isDeviceRevokedError(err)) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (isCloudAuthorizationError(err)) {
+            setSyncStatus('failed');
+            setLastSyncError(
+              'Device authorization failed while verifying your cloud vault.'
+            );
+            throw new Error(
+              'Could not verify device authorization with the cloud server. Please sign in again and try again.'
+            );
+          }
+          // Genuine network/transient error: fall back to local IndexedDB metadata for offline unlock
         }
       }
 
@@ -585,7 +696,16 @@ export function VaultProvider({
       }
       announce('Your vault is now unlocked.', { tone: 'success' });
     },
-    [user, cloudAdapter, isOnline, reloadDecryptedCredentials, syncNow, announce]
+    [
+      user,
+      cloudAdapter,
+      isOnline,
+      getDeviceAuthForUser,
+      handleDeviceRevoked,
+      reloadDecryptedCredentials,
+      syncNow,
+      announce,
+    ]
   );
 
   const verifyMasterPassword = useCallback(
@@ -603,8 +723,13 @@ export function VaultProvider({
 
   const changeMasterPassword = useCallback(
     async (currentMasterPassword: string, newMasterPassword: string) => {
-      if (!user || !vaultMetadata) {
+      if (!user || !vaultKeyRef.current || !vaultMetadata) {
         throw new Error('Please unlock your vault first.');
+      }
+      if (vaultMetadata.syncStatus === 'conflict') {
+        throw new Error(
+          'You have an unresolved Master Password sync conflict. Please resolve it in Sync Status before changing your Master Password.'
+        );
       }
       const { vaultKey, metadata } = await rewrapVaultKey(
         currentMasterPassword,
@@ -619,17 +744,74 @@ export function VaultProvider({
 
       if (cloudAdapter && isOnline) {
         try {
-          const saved = await cloudAdapter.upsertVaultMetadata(metadata);
-          const syncedMeta = mapRemoteMetadataToLocal(saved);
-          await vaultDb.vaultMetadata.put(syncedMeta);
-          setVaultMetadata(syncedMeta);
-        } catch {
+          const deviceAuth = await getDeviceAuthForUser(user.id);
+          const upsertRes = await cloudAdapter.upsertVaultMetadata(
+            metadata,
+            deviceAuth
+          );
+          if (upsertRes.status === 'synced') {
+            const syncedMeta = mapRemoteMetadataToLocal(upsertRes.metadata);
+            await vaultDb.vaultMetadata.put(syncedMeta);
+            setVaultMetadata(syncedMeta);
+            setLastSyncError(null);
+            const pending = await getPendingSyncCount(vaultDb, user.id);
+            setSyncStatus(pending > 0 ? 'pending' : 'synced');
+          } else {
+            const conflictedMeta: VaultMetadataRecord = {
+              ...metadata,
+              syncStatus: 'conflict',
+              conflictRemoteMetadata: toConflictMetadataSnapshot(
+                upsertRes.metadata
+              ),
+            };
+            await vaultDb.vaultMetadata.put(conflictedMeta);
+            setVaultMetadata(conflictedMeta);
+            setSyncStatus('conflict');
+            setLastSyncError(
+              'Another device updated your Master Password first. Visit Sync Status to resolve this without losing passwords.'
+            );
+            throw new Error(
+              'Another device already updated your Master Password in the cloud. Please review the conflict in Sync Status.'
+            );
+          }
+        } catch (err) {
+          if (isDeviceRevokedError(err)) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (
+            err instanceof Error &&
+            err.message.includes('already updated your Master Password')
+          ) {
+            throw err;
+          }
+          if (isCloudAuthorizationError(err)) {
+            setSyncStatus('failed');
+            setLastSyncError(
+              'Master password changed locally, but cloud authorization failed.'
+            );
+            throw new Error(
+              'Your master password was updated on this device, but cloud device authorization failed. Please sign in again to sync this change.'
+            );
+          }
           setSyncStatus('pending');
         }
+      } else {
+        setSyncStatus(isOnline ? 'pending' : 'offline');
       }
       announce('Your master password has been updated.', { tone: 'success' });
     },
-    [user, vaultMetadata, cloudAdapter, isOnline, announce]
+    [
+      user,
+      vaultMetadata,
+      cloudAdapter,
+      isOnline,
+      getDeviceAuthForUser,
+      handleDeviceRevoked,
+      announce,
+    ]
   );
 
   const addCredential = useCallback(
@@ -905,6 +1087,393 @@ export function VaultProvider({
     ]
   );
 
+  const resolveMetadataConflict = useCallback(
+    async (
+      strategy: 'keep-local' | 'keep-remote',
+      cloudMasterPassword?: string
+    ) => {
+      if (!user || !vaultKeyRef.current || !vaultMetadata) {
+        throw new Error('Please unlock your vault first.');
+      }
+      if (
+        vaultMetadata.syncStatus !== 'conflict' ||
+        !vaultMetadata.conflictRemoteMetadata
+      ) {
+        throw new Error('No Master Password conflict needs resolution.');
+      }
+      if ((vaultMetadata.baseRemoteVersion ?? 0) === 0) {
+        throw new Error(
+          'Independently initialized vaults use separate encryption keys and cannot use Keep Local / Keep Remote. Use the vault merge recovery option instead.'
+        );
+      }
+      if (!cloudAdapter || !isOnline) {
+        throw new Error(
+          'You must be online to resolve a Master Password sync conflict.'
+        );
+      }
+      if (isSyncingRef.current) {
+        throw new Error(
+          'A cloud sync is already in progress. Please wait a moment and try again.'
+        );
+      }
+
+      const remoteSnap = vaultMetadata.conflictRemoteMetadata;
+
+      if (strategy === 'keep-remote') {
+        if (!cloudMasterPassword) {
+          throw new Error(
+            'Please enter the Master Password used on the other device so VAULT can verify it before switching.'
+          );
+        }
+
+        let targetRemoteMeta: VaultMetadataRecord = {
+          id: vaultMetadata.id,
+          userId: user.id,
+          wrappedVaultKey: remoteSnap.wrappedVaultKey,
+          keyWrapNonce: remoteSnap.keyWrapNonce,
+          keyDerivationSalt: remoteSnap.keyDerivationSalt,
+          keyDerivationParameters: remoteSnap.keyDerivationParameters,
+          encryptionVersion: remoteSnap.encryptionVersion,
+          metadataVersion: remoteSnap.metadataVersion,
+          baseRemoteVersion: remoteSnap.metadataVersion,
+          conflictRemoteMetadata: null,
+          createdAt: vaultMetadata.createdAt,
+          updatedAt: remoteSnap.updatedAt,
+          syncStatus: 'synced',
+        };
+
+        try {
+          const deviceAuth = await getDeviceAuthForUser(user.id);
+          const latestRemote = await cloudAdapter.fetchVaultMetadata(
+            user.id,
+            deviceAuth
+          );
+          if (!latestRemote) {
+            throw new Error(
+              'Could not verify your cloud vault settings right now. Please try again.'
+            );
+          }
+          targetRemoteMeta = mapRemoteMetadataToLocal(latestRemote);
+        } catch (err) {
+          if (isDeviceRevokedError(err)) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (isCloudAuthorizationError(err)) {
+            setSyncStatus('failed');
+            setLastSyncError(
+              'Device authorization failed while verifying your cloud vault.'
+            );
+            throw new Error(
+              'Could not verify device authorization with the cloud server. Please sign in again and try again.'
+            );
+          }
+          throw err;
+        }
+
+        const verifiedKey = await unlockVaultKey(
+          cloudMasterPassword,
+          targetRemoteMeta,
+          user.id
+        );
+        await vaultDb.vaultMetadata.put(targetRemoteMeta);
+        vaultKeyRef.current = verifiedKey;
+        setVaultMetadata(targetRemoteMeta);
+        setLastSyncError(null);
+        await reloadDecryptedCredentials(user.id, verifiedKey);
+
+        const syncOutcome = await executeCloudSync();
+        if (syncOutcome.status !== 'completed' || !syncOutcome.result) {
+          throw new Error(
+            'Could not finish synchronizing after switching Master Passwords. Please retry Sync Now.'
+          );
+        }
+        if (syncOutcome.result.deviceRevoked) {
+          throw new Error(
+            'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+          );
+        }
+        if (syncOutcome.result.metadataConflict) {
+          throw new Error(
+            'Another device updated your Master Password again while syncing. Please review the updated conflict.'
+          );
+        }
+        if (syncOutcome.result.overallStatus === 'failed') {
+          throw new Error(
+            syncOutcome.result.errorMessage ??
+              'Switched to your cloud Master Password locally, but entry sync failed. Please retry Sync Now.'
+          );
+        }
+        announce('Switched to your cloud Master Password cleanly.', {
+          tone: 'success',
+        });
+        return;
+      }
+
+      // keep-local: rebase local wrapped key onto cloud's latest metadataVersion and push
+      const rebasedMeta: VaultMetadataRecord = {
+        ...vaultMetadata,
+        baseRemoteVersion: remoteSnap.metadataVersion,
+        metadataVersion: remoteSnap.metadataVersion + 1,
+        conflictRemoteMetadata: null,
+        syncStatus: 'pending',
+        updatedAt: new Date().toISOString(),
+      };
+      await vaultDb.vaultMetadata.put(rebasedMeta);
+      setVaultMetadata(rebasedMeta);
+      setLastSyncError(null);
+
+      const syncOutcome = await executeCloudSync();
+      if (syncOutcome.status !== 'completed' || !syncOutcome.result) {
+        throw new Error(
+          'Your choice was saved locally, but cloud sync did not complete. Please retry Sync Now when online.'
+        );
+      }
+      if (syncOutcome.result.deviceRevoked) {
+        throw new Error(
+          'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+        );
+      }
+      if (syncOutcome.result.metadataConflict) {
+        throw new Error(
+          'Another device updated your Master Password again before this change could be saved. Please review the updated conflict.'
+        );
+      }
+      if (syncOutcome.result.overallStatus === 'failed') {
+        throw new Error(
+          syncOutcome.result.errorMessage ??
+            'Could not upload your Master Password update to the cloud right now. Retry Sync Now to finish.'
+        );
+      }
+
+      const confirmedMeta = await vaultDb.vaultMetadata.get(user.id);
+      if (confirmedMeta?.syncStatus !== 'synced') {
+        throw new Error(
+          'Your Master Password update could not be confirmed on the cloud server. Please retry Sync Now.'
+        );
+      }
+
+      announce('Updated cloud vault to keep this device’s Master Password.', {
+        tone: 'success',
+      });
+    },
+    [
+      user,
+      vaultMetadata,
+      cloudAdapter,
+      isOnline,
+      getDeviceAuthForUser,
+      handleDeviceRevoked,
+      reloadDecryptedCredentials,
+      executeCloudSync,
+      announce,
+    ]
+  );
+
+  const resolveIndependentSetupConflict = useCallback(
+    async (cloudMasterPassword: string): Promise<{ mergedCount: number }> => {
+      if (!user || !vaultKeyRef.current || !vaultMetadata) {
+        throw new Error('Please unlock this device’s vault first.');
+      }
+      if (
+        vaultMetadata.syncStatus !== 'conflict' ||
+        (vaultMetadata.baseRemoteVersion ?? 0) !== 0 ||
+        !vaultMetadata.conflictRemoteMetadata
+      ) {
+        throw new Error('No independent vault setup conflict is active.');
+      }
+      if (!cloudMasterPassword) {
+        throw new Error(
+          'Please enter the Master Password for the existing cloud vault to recover and merge passwords safely.'
+        );
+      }
+      if (!cloudAdapter || !isOnline) {
+        throw new Error(
+          'You must be online to verify the cloud vault and safely merge your passwords.'
+        );
+      }
+      if (isSyncingRef.current) {
+        throw new Error(
+          'A cloud sync is already in progress. Please wait a moment and try again.'
+        );
+      }
+
+      let remoteAsRecord: VaultMetadataRecord;
+      let cloudKey: CryptoKey;
+      let remoteEntries: Awaited<ReturnType<CloudVaultAdapter['fetchAllEntries']>>;
+
+      try {
+        const deviceAuth = await getDeviceAuthForUser(user.id);
+        const latestRemoteMeta = await cloudAdapter.fetchVaultMetadata(
+          user.id,
+          deviceAuth
+        );
+        if (!latestRemoteMeta) {
+          throw new Error(
+            'Could not retrieve the existing cloud vault metadata. Please try again.'
+          );
+        }
+
+        remoteAsRecord = mapRemoteMetadataToLocal(latestRemoteMeta);
+
+        // Verify cloud Master Password and unwrap cloud VEK (VEK_B) before touching any local entries
+        cloudKey = await unlockVaultKey(
+          cloudMasterPassword,
+          remoteAsRecord,
+          user.id
+        );
+
+        remoteEntries = await cloudAdapter.fetchAllEntries(user.id, deviceAuth);
+      } catch (err) {
+        if (isDeviceRevokedError(err)) {
+          await handleDeviceRevoked(user.id);
+          throw new Error(
+            'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+          );
+        }
+        if (isCloudAuthorizationError(err)) {
+          setSyncStatus('failed');
+          setLastSyncError(
+            'Device authorization failed while verifying your cloud vault.'
+          );
+          throw new Error(
+            'Could not verify device authorization with the cloud server. Please sign in again and try again.'
+          );
+        }
+        throw err;
+      }
+
+      // Phase 1: Prepare and validate ALL transformed records in memory before any Dexie writes.
+      // Any failure leaves original VEK_A metadata and all local entries completely untouched.
+      const localKey = vaultKeyRef.current;
+      const localEntries = await vaultDb.vaultEntries
+        .where('userId')
+        .equals(user.id)
+        .toArray();
+      const cloudIds = new Set(remoteEntries.map((r) => r.id));
+      const reservedIds = new Set([
+        ...cloudIds,
+        ...localEntries.map((r) => r.id),
+      ]);
+
+      const preparedEntries: PreparedIndependentMergeEntry[] = [];
+      const tombstoneIdsToPurge: string[] = [];
+
+      for (const row of localEntries) {
+        if (row.deletedAt !== null) {
+          // Purge offline VEK_A tombstones instead of pushing them into the VEK_B cloud vault
+          tombstoneIdsToPurge.push(row.id);
+          continue;
+        }
+
+        const payload = await decryptCredentialPayload(
+          localKey,
+          user.id,
+          row.id,
+          row.encryptedPayload,
+          row.encryptionNonce
+        );
+
+        let targetId = row.id;
+        if (cloudIds.has(targetId)) {
+          targetId = crypto.randomUUID();
+          while (reservedIds.has(targetId)) {
+            targetId = crypto.randomUUID();
+          }
+          reservedIds.add(targetId);
+        }
+        cloudIds.add(targetId);
+
+        const reencrypted = await encryptCredentialPayload(
+          cloudKey,
+          user.id,
+          targetId,
+          payload
+        );
+
+        preparedEntries.push({
+          replaceFromId: row.id,
+          entry: {
+            id: targetId,
+            userId: user.id,
+            encryptedPayload: reencrypted.encryptedPayload,
+            encryptionNonce: reencrypted.encryptionNonce,
+            recordVersion: 1,
+            baseRemoteVersion: 0,
+            createdAt: row.createdAt,
+            updatedAt: row.updatedAt,
+            deletedAt: null,
+            syncStatus: 'pending',
+            lastSyncError: null,
+          },
+        });
+      }
+
+      // Phase 2: Commit metadata switch, entry re-encryptions, tombstone purges, and syncQueue atomically
+      await commitIndependentSetupMerge(vaultDb, {
+        userId: user.id,
+        remoteMetadata: remoteAsRecord,
+        preparedEntries,
+        tombstoneIdsToPurge,
+      });
+
+      vaultKeyRef.current = cloudKey;
+      setVaultMetadata(remoteAsRecord);
+      setLastSyncError(null);
+      await reloadDecryptedCredentials(user.id, cloudKey);
+
+      const syncOutcome = await executeCloudSync();
+      if (syncOutcome.status !== 'completed' || !syncOutcome.result) {
+        throw new Error(
+          'Your local passwords were re-encrypted for your cloud vault, but cloud synchronization did not run. Retry Sync Now when online.'
+        );
+      }
+      if (syncOutcome.result.deviceRevoked) {
+        throw new Error(
+          'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+        );
+      }
+      if (syncOutcome.result.overallStatus === 'failed') {
+        throw new Error(
+          syncOutcome.result.errorMessage ??
+            'Your local passwords were re-encrypted for your cloud vault, but uploading to the cloud failed. Retry Sync Now to finish.'
+        );
+      }
+      if (
+        syncOutcome.result.metadataConflict ||
+        syncOutcome.result.conflictCount > 0 ||
+        syncOutcome.result.overallStatus !== 'synced'
+      ) {
+        announce(
+          'Local passwords were switched to your cloud key, but remaining items still need review in Sync Status.',
+          { tone: 'info' }
+        );
+        return { mergedCount: preparedEntries.length };
+      }
+
+      announce(
+        `Safely merged ${preparedEntries.length} local password${
+          preparedEntries.length === 1 ? '' : 's'
+        } into your cloud vault.`,
+        { tone: 'success' }
+      );
+      return { mergedCount: preparedEntries.length };
+    },
+    [
+      user,
+      vaultMetadata,
+      cloudAdapter,
+      isOnline,
+      getDeviceAuthForUser,
+      handleDeviceRevoked,
+      reloadDecryptedCredentials,
+      executeCloudSync,
+      announce,
+    ]
+  );
+
   const updatePreferences = useCallback(
     async (patch: Partial<UserPreferences>) => {
       if (!user) return;
@@ -958,7 +1527,7 @@ export function VaultProvider({
     [user, credentials, verifyMasterPassword]
   );
 
-  const importEncryptedBackup = useCallback(
+  const classifyBackupEntries = useCallback(
     async (rawBackupJson: string, backupMasterPassword: string) => {
       if (!user || !vaultKeyRef.current) {
         throw new Error('Please unlock your vault before restoring a backup.');
@@ -969,24 +1538,227 @@ export function VaultProvider({
         backupMasterPassword
       );
 
-      let restoredCount = 0;
-      let skippedDuplicates = 0;
+      const existingRows = await vaultDb.vaultEntries
+        .where('userId')
+        .equals(user.id)
+        .toArray();
+      const existingIds = new Set(existingRows.map((row) => row.id));
+      const deletedTombstones = new Map<string, string>();
 
-      for (const item of restoredEntries) {
-        const duplicate = credentials.find(
+      for (const row of existingRows) {
+        if (row.deletedAt !== null) {
+          deletedTombstones.set(row.id, row.deletedAt);
+        }
+      }
+
+      // If online, also inspect cloud tombstones so a brand-new device knows
+      // about entries deleted earlier on other devices before importing.
+      if (cloudAdapter && isOnline) {
+        try {
+          const device = await getOrCreateDeviceState(vaultDb, user.id);
+          const deviceAuth: DeviceAuthContext = {
+            deviceIdentifier: device.deviceIdentifier,
+            deviceToken: device.deviceSecret ?? '',
+            deviceName: device.deviceName,
+          };
+
+          // Ensure device is registered and not revoked BEFORE calling sync_fetch_vault_entries
+          const remoteDevices = await cloudAdapter.fetchDevices(
+            user.id,
+            deviceAuth
+          );
+          const existingRemoteDevice = remoteDevices.find(
+            (d) => d.device_identifier === device.deviceIdentifier
+          );
+          if (existingRemoteDevice?.revoked_at) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (!existingRemoteDevice) {
+            const registered = await cloudAdapter.upsertDeviceSync({
+              userId: user.id,
+              deviceIdentifier: device.deviceIdentifier,
+              deviceName: device.deviceName,
+              lastKnownVersion: device.lastKnownVersion,
+              deviceToken: deviceAuth.deviceToken,
+            });
+            if (registered.revoked_at) {
+              await handleDeviceRevoked(user.id);
+              throw new Error(
+                'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+              );
+            }
+          }
+
+          const remoteRows = await cloudAdapter.fetchAllEntries(
+            user.id,
+            deviceAuth
+          );
+          for (const remote of remoteRows) {
+            existingIds.add(remote.id);
+            if (remote.deleted_at !== null) {
+              deletedTombstones.set(remote.id, remote.deleted_at);
+            }
+          }
+        } catch (err) {
+          if (isDeviceRevokedError(err)) {
+            await handleDeviceRevoked(user.id);
+            throw new Error(
+              'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+            );
+          }
+          if (isCloudAuthorizationError(err)) {
+            throw err instanceof Error
+              ? err
+              : new Error(
+                  'Authorization check failed before reading cloud backup history.'
+                );
+          }
+          // Offline or genuine transient network failure: proceed safely with local tombstones
+        }
+      }
+
+      const classified = restoredEntries.map((item) => {
+        const exactDuplicate = credentials.find(
           (c) =>
             c.title.toLowerCase() === item.payload.title.toLowerCase() &&
             c.username.toLowerCase() === item.payload.username.toLowerCase() &&
-            c.password === item.payload.password
+            c.password === item.payload.password &&
+            c.category === item.payload.category
         );
-        if (duplicate) {
+        if (exactDuplicate) {
+          return {
+            item,
+            preview: {
+              id: item.id,
+              title: item.payload.title,
+              username: item.payload.username,
+              category: item.payload.category,
+              deletedAt: null,
+              status: 'duplicate',
+            } satisfies BackupRestorePreviewItem,
+          };
+        }
+
+        const newerLiveMatch = credentials.find(
+          (c) =>
+            (c.id === item.id ||
+              (c.title.toLowerCase() === item.payload.title.toLowerCase() &&
+                c.username.toLowerCase() ===
+                  item.payload.username.toLowerCase())) &&
+            Date.parse(c.updatedAt) >= Date.parse(item.updatedAt)
+        );
+        if (newerLiveMatch) {
+          return {
+            item,
+            preview: {
+              id: item.id,
+              title: item.payload.title,
+              username: item.payload.username,
+              category: item.payload.category,
+              deletedAt: null,
+              status: 'newer-exists',
+            } satisfies BackupRestorePreviewItem,
+          };
+        }
+
+        const deletedAt = deletedTombstones.get(item.id) ?? null;
+        if (deletedAt) {
+          return {
+            item,
+            preview: {
+              id: item.id,
+              title: item.payload.title,
+              username: item.payload.username,
+              category: item.payload.category,
+              deletedAt,
+              status: 'previously-deleted',
+            } satisfies BackupRestorePreviewItem,
+          };
+        }
+
+        return {
+          item,
+          preview: {
+            id: item.id,
+            title: item.payload.title,
+            username: item.payload.username,
+            category: item.payload.category,
+            deletedAt: null,
+            status: 'new',
+          } satisfies BackupRestorePreviewItem,
+        };
+      });
+
+      return { classified, existingIds };
+    },
+    [user, cloudAdapter, isOnline, credentials, handleDeviceRevoked]
+  );
+
+  const previewEncryptedBackup = useCallback(
+    async (
+      rawBackupJson: string,
+      backupMasterPassword: string
+    ): Promise<BackupRestorePreview> => {
+      const { classified } = await classifyBackupEntries(
+        rawBackupJson,
+        backupMasterPassword
+      );
+      return {
+        totalEntries: classified.length,
+        items: classified.map((c) => c.preview),
+      };
+    },
+    [classifyBackupEntries]
+  );
+
+  const importEncryptedBackup = useCallback(
+    async (
+      rawBackupJson: string,
+      backupMasterPassword: string,
+      options?: { restoreDeletedIds?: string[] }
+    ) => {
+      if (!user || !vaultKeyRef.current) {
+        throw new Error('Please unlock your vault before restoring a backup.');
+      }
+
+      const { classified, existingIds } = await classifyBackupEntries(
+        rawBackupJson,
+        backupMasterPassword
+      );
+      const allowedDeletedIds = new Set(options?.restoreDeletedIds ?? []);
+
+      let restoredCount = 0;
+      let skippedDuplicates = 0;
+      let skippedDeleted = 0;
+
+      for (const { item, preview } of classified) {
+        if (
+          preview.status === 'duplicate' ||
+          preview.status === 'newer-exists'
+        ) {
           skippedDuplicates++;
           continue;
         }
 
-        const newId = credentials.some((c) => c.id === item.id)
-          ? crypto.randomUUID()
-          : item.id;
+        if (
+          preview.status === 'previously-deleted' &&
+          !allowedDeletedIds.has(item.id)
+        ) {
+          skippedDeleted++;
+          continue;
+        }
+
+        // Always allocate a fresh UUID so restored records cannot collide with
+        // or resurrect previously deleted tombstones on any device or in the cloud.
+        let newId = crypto.randomUUID();
+        while (existingIds.has(newId)) {
+          newId = crypto.randomUUID();
+        }
+        existingIds.add(newId);
+
         const { encryptedPayload, encryptionNonce } =
           await encryptCredentialPayload(
             vaultKeyRef.current,
@@ -1006,7 +1778,7 @@ export function VaultProvider({
             recordVersion: 1,
             baseRemoteVersion: 0,
             createdAt: item.createdAt || now,
-            updatedAt: now,
+            updatedAt: item.updatedAt || now,
             deletedAt: null,
             syncStatus: isOnline ? 'pending' : 'offline',
             lastSyncError: null,
@@ -1026,11 +1798,11 @@ export function VaultProvider({
         { tone: 'success' }
       );
 
-      return { restoredCount, skippedDuplicates };
+      return { restoredCount, skippedDuplicates, skippedDeleted };
     },
     [
       user,
-      credentials,
+      classifyBackupEntries,
       isOnline,
       cloudAdapter,
       reloadDecryptedCredentials,
@@ -1043,19 +1815,46 @@ export function VaultProvider({
     DeviceSyncRecord[]
   > => {
     if (!user || !cloudAdapter) return [];
-    const rows = await cloudAdapter.fetchDevices(user.id);
+    const device = await getOrCreateDeviceState(vaultDb, user.id);
+    const deviceAuth: DeviceAuthContext = {
+      deviceIdentifier: device.deviceIdentifier,
+      deviceToken: device.deviceSecret ?? '',
+      deviceName: device.deviceName,
+    };
+    const rows = await cloudAdapter.fetchDevices(user.id, deviceAuth);
+    const current = rows.find(
+      (r) => r.device_identifier === device.deviceIdentifier
+    );
+    if (current?.revoked_at) {
+      await handleDeviceRevoked(user.id);
+      return [];
+    }
     return rows.map(mapRemoteDeviceToLocal);
-  }, [user, cloudAdapter]);
+  }, [user, cloudAdapter, handleDeviceRevoked]);
 
   const revokeConnectedDevice = useCallback(
     async (deviceId: string) => {
       if (!user || !cloudAdapter) {
         throw new Error('You must be online to remove a device.');
       }
-      await cloudAdapter.revokeDevice(user.id, deviceId);
+      const device = await getOrCreateDeviceState(vaultDb, user.id);
+      const deviceAuth: DeviceAuthContext = {
+        deviceIdentifier: device.deviceIdentifier,
+        deviceToken: device.deviceSecret ?? '',
+        deviceName: device.deviceName,
+      };
+      try {
+        await cloudAdapter.revokeDevice(user.id, deviceId, deviceAuth);
+      } catch (err) {
+        if (isDeviceRevokedError(err)) {
+          await handleDeviceRevoked(user.id);
+          return;
+        }
+        throw err;
+      }
       announce('Device removed from your sync list.', { tone: 'info' });
     },
-    [user, cloudAdapter, announce]
+    [user, cloudAdapter, handleDeviceRevoked, announce]
   );
 
   const value = useMemo<VaultContextValue>(
@@ -1088,9 +1887,12 @@ export function VaultProvider({
       deleteCredential,
       recordCredentialAccess,
       resolveConflict,
+      resolveMetadataConflict,
+      resolveIndependentSetupConflict,
       syncNow,
       updatePreferences,
       exportEncryptedBackup,
+      previewEncryptedBackup,
       importEncryptedBackup,
       fetchConnectedDevices,
       revokeConnectedDevice,
@@ -1123,9 +1925,12 @@ export function VaultProvider({
       deleteCredential,
       recordCredentialAccess,
       resolveConflict,
+      resolveMetadataConflict,
+      resolveIndependentSetupConflict,
       syncNow,
       updatePreferences,
       exportEncryptedBackup,
+      previewEncryptedBackup,
       importEncryptedBackup,
       fetchConnectedDevices,
       revokeConnectedDevice,
@@ -1133,14 +1938,8 @@ export function VaultProvider({
   );
 
   return (
-    <VaultContext.Provider value={value}>{children}</VaultContext.Provider>
+    <VaultReactContext.Provider value={value}>
+      {children}
+    </VaultReactContext.Provider>
   );
-}
-
-export function useVault(): VaultContextValue {
-  const ctx = useContext(VaultContext);
-  if (!ctx) {
-    throw new Error('useVault must be used inside VaultProvider');
-  }
-  return ctx;
 }

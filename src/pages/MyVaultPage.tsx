@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ConflictModal } from '../components/ConflictModal';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import { CATEGORY_LIST, CATEGORY_META } from '../lib/categories';
 import type { CredentialCategory, DecryptedCredential } from '../types/vault';
 

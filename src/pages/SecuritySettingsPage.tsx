@@ -11,9 +11,9 @@ import {
   User,
 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useAccessibility } from '../context/AccessibilityContext';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAccessibility } from '../context/vaultHooks';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 import { validateMasterPasswordStrength } from '../lib/validation';
 import {
   isBiometricSupported,
@@ -23,11 +23,13 @@ import {
 export function SecuritySettingsPage() {
   const { user } = useAuth();
   const {
+    vaultMetadata,
     preferences,
     updatePreferences,
     changeMasterPassword,
     lockVault,
   } = useVault();
+  const hasMetadataConflict = vaultMetadata?.syncStatus === 'conflict';
   const { largeText, voiceGuidance, announce } = useAccessibility();
   const navigate = useNavigate();
 
@@ -339,6 +341,24 @@ export function SecuritySettingsPage() {
           </div>
         )}
 
+        {hasMetadataConflict && (
+          <div
+            role="alert"
+            className="mt-4 flex flex-col gap-2 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm font-semibold text-amber-950"
+          >
+            <span>
+              You have an unresolved Master Password sync conflict. Please
+              resolve it in Sync Status before changing your Master Password.
+            </span>
+            <Link
+              to="/settings/sync"
+              className="inline-flex w-fit items-center underline hover:text-amber-900"
+            >
+              Open Sync Status
+            </Link>
+          </div>
+        )}
+
         <form onSubmit={handleChangeMasterPassword} className="mt-5 space-y-4">
           <div>
             <label
@@ -392,7 +412,7 @@ export function SecuritySettingsPage() {
 
           <button
             type="submit"
-            disabled={savingPw}
+            disabled={savingPw || hasMetadataConflict}
             className="min-h-[50px] rounded-xl bg-[#0F2547] px-6 py-3 text-base font-bold text-white hover:bg-[#173564] disabled:opacity-60"
           >
             {savingPw ? 'Updating Master Key...' : 'Update Master Password'}

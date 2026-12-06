@@ -1,17 +1,21 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
   Clock,
   CloudOff,
+  Download,
   RefreshCw,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { ConflictModal } from '../components/ConflictModal';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import type { DecryptedCredential } from '../types/vault';
 
 export function SyncStatusPage() {
   const {
+    vaultMetadata,
     syncStatus,
     isOnline,
     isSyncing,
@@ -24,9 +28,49 @@ export function SyncStatusPage() {
     syncQueueItems,
     syncNow,
     resolveConflict,
+    resolveMetadataConflict,
+    resolveIndependentSetupConflict,
   } = useVault();
 
   const [reviewing, setReviewing] = useState<DecryptedCredential | null>(null);
+  const [cloudMetaPassword, setCloudMetaPassword] = useState('');
+  const [metaBusy, setMetaBusy] = useState(false);
+  const [metaError, setMetaError] = useState<string | null>(null);
+
+  const hasMetadataConflict = Boolean(
+    vaultMetadata?.syncStatus === 'conflict' &&
+      vaultMetadata.conflictRemoteMetadata
+  );
+  const isIndependentSetupConflict = Boolean(
+    hasMetadataConflict && (vaultMetadata?.baseRemoteVersion ?? 0) === 0
+  );
+
+  async function handleMetadataAction(
+    action: 'keep-local' | 'keep-remote' | 'merge-setup',
+    e?: FormEvent
+  ) {
+    if (e) e.preventDefault();
+    setMetaError(null);
+    setMetaBusy(true);
+    try {
+      if (action === 'merge-setup') {
+        await resolveIndependentSetupConflict(cloudMetaPassword);
+      } else if (action === 'keep-remote') {
+        await resolveMetadataConflict('keep-remote', cloudMetaPassword);
+      } else {
+        await resolveMetadataConflict('keep-local');
+      }
+      setCloudMetaPassword('');
+    } catch (err) {
+      setMetaError(
+        err instanceof Error
+          ? err.message
+          : 'Could not resolve the vault key conflict.'
+      );
+    } finally {
+      setMetaBusy(false);
+    }
+  }
 
   const conflictItems = conflictCredentials;
   const titleById = new Map(credentials.map((c) => [c.id, c.title]));
@@ -62,7 +106,7 @@ export function SyncStatusPage() {
         <div className="flex items-start gap-4">
           {!isOnline || syncStatus === 'offline' ? (
             <CloudOff className="h-8 w-8 text-slate-600" aria-hidden="true" />
-          ) : conflictCount > 0 ? (
+          ) : conflictCount > 0 || hasMetadataConflict ? (
             <AlertTriangle
               className="h-8 w-8 text-amber-700"
               aria-hidden="true"
@@ -80,6 +124,8 @@ export function SyncStatusPage() {
             <h2 className="text-xl font-bold text-slate-900">
               {!isOnline
                 ? 'Currently Offline'
+                : hasMetadataConflict
+                ? 'Master Password Sync Needs Review'
                 : conflictCount > 0
                 ? `${conflictCount} Entry Needs Review`
                 : syncStatus === 'failed'
@@ -98,13 +144,120 @@ export function SyncStatusPage() {
                 : 'No cloud sync completed on this device yet.'}
             </p>
             {lastSyncError && (
-              <p className="mt-2 rounded-xl bg-red-50 p-3 text-sm font-semibold text-red-800">
+              <p
+                role="alert"
+                className="mt-2 rounded-xl bg-red-50 p-3 text-sm font-semibold text-red-800"
+              >
                 {lastSyncError}
               </p>
             )}
           </div>
         </div>
       </section>
+
+      {/* Metadata Key Conflict Section */}
+      {hasMetadataConflict && (
+        <section
+          role="region"
+          aria-label="Master Password sync conflict"
+          className="rounded-3xl border-2 border-red-300 bg-red-50 p-6"
+        >
+          <h2 className="text-xl font-bold text-red-950">
+            {isIndependentSetupConflict
+              ? 'Two Separate Vaults Created Offline'
+              : 'Master Password Change Conflict'}
+          </h2>
+          <p className="mt-2 text-sm leading-relaxed text-red-900">
+            {isIndependentSetupConflict
+              ? 'This device and another device each set up a new vault offline with different encryption keys. To make sure no saved passwords become unreadable, ordinary Keep Local / Keep Remote is disabled. Export an encrypted backup first, then enter the existing cloud Master Password to safely re-encrypt and merge this device’s entries.'
+              : 'Another device updated your Master Password while this device had an unsynced Master Password change. Choose which Master Password to keep.'}
+          </p>
+
+          {metaError && (
+            <div
+              role="alert"
+              className="mt-4 flex items-start gap-2 rounded-xl border border-red-200 bg-white p-3 text-sm font-semibold text-red-900"
+            >
+              <AlertCircle
+                className="mt-0.5 h-4 w-4 shrink-0"
+                aria-hidden="true"
+              />
+              <span>{metaError}</span>
+            </div>
+          )}
+
+          {isIndependentSetupConflict && (
+            <div className="mt-4">
+              <Link
+                to="/settings/backup"
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-bold text-[#0F2547] hover:bg-slate-50"
+              >
+                <Download className="h-4 w-4" aria-hidden="true" />
+                <span>Download Encrypted Backup First</span>
+              </Link>
+            </div>
+          )}
+
+          <form
+            onSubmit={(e) =>
+              void handleMetadataAction(
+                isIndependentSetupConflict ? 'merge-setup' : 'keep-remote',
+                e
+              )
+            }
+            className="mt-4 space-y-3"
+          >
+            <div>
+              <label
+                htmlFor="cloud-meta-master-pw"
+                className="block text-sm font-semibold text-red-950"
+              >
+                {isIndependentSetupConflict
+                  ? 'Existing cloud vault Master Password'
+                  : 'Other device’s cloud Master Password'}
+              </label>
+              <input
+                id="cloud-meta-master-pw"
+                type="password"
+                value={cloudMetaPassword}
+                onChange={(e) => setCloudMetaPassword(e.target.value)}
+                className="mt-1 min-h-[46px] w-full rounded-xl border border-red-200 bg-white px-3.5 text-base"
+                placeholder="Enter the Master Password stored in the cloud"
+              />
+            </div>
+
+            {!isOnline && (
+              <p className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-950">
+                You are currently offline. Connect to the internet to resolve this
+                Master Password sync conflict safely.
+              </p>
+            )}
+
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="submit"
+                disabled={metaBusy || !isOnline}
+                className="min-h-[46px] rounded-xl bg-[#0F2547] px-5 py-2 text-sm font-bold text-white hover:bg-[#173564] disabled:opacity-60"
+              >
+                {isIndependentSetupConflict
+                  ? 'Safely Merge Local Passwords into Cloud Vault'
+                  : 'Use Cloud Master Password'}
+              </button>
+
+              {!isIndependentSetupConflict && (
+                <button
+                  type="button"
+                  disabled={metaBusy || !isOnline}
+                  onClick={() => void handleMetadataAction('keep-local')}
+                  className="min-h-[46px] rounded-xl border border-slate-300 bg-white px-5 py-2 text-sm font-bold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  Keep This Device’s Master Password
+                </button>
+              )}
+            </div>
+          </form>
+        </section>
+      )}
 
       {/* Conflicts Section */}
       {conflictItems.length > 0 && (

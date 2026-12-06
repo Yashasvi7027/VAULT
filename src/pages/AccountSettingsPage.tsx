@@ -7,14 +7,16 @@ import {
   User,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 
 export function AccountSettingsPage() {
   const {
     user,
     session,
     isOfflineSession,
+    isPasswordRecovery,
+    clearPasswordRecovery,
     updateAccountPassword,
     logout,
   } = useAuth();
@@ -47,6 +49,7 @@ export function AccountSettingsPage() {
       if (!res.ok) {
         setError(res.error ?? 'Could not update your account password.');
       } else {
+        clearPasswordRecovery();
         setNewPassword('');
         setConfirmPassword('');
         setSuccess(
@@ -74,6 +77,17 @@ export function AccountSettingsPage() {
           Manage your VAULT account email, sign-in password, and current session.
         </p>
       </div>
+
+      {isPasswordRecovery && (
+        <div
+          role="status"
+          className="rounded-2xl border-2 border-blue-300 bg-[#EBF3FE] p-4 text-sm font-medium text-[#0F2547]"
+        >
+          <strong>Password reset link opened:</strong> Enter a new account
+          sign-in password below. Your separate Master Password and locked
+          passwords are not affected.
+        </div>
+      )}
 
       {/* Account Details */}
       <section className="rounded-3xl border border-slate-200 bg-white p-6 shadow-xs">

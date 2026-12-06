@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { ChevronRight, Search } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { VoiceControlBar } from '../components/VoiceControlBar';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import { CATEGORY_LIST, CATEGORY_META } from '../lib/categories';
 import type { CredentialCategory } from '../types/vault';
 

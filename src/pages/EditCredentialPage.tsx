@@ -1,7 +1,7 @@
 import { ArrowLeft, Pencil } from 'lucide-react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { CredentialForm } from '../components/CredentialForm';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 
 export function EditCredentialPage() {
   const { id } = useParams<{ id: string }>();

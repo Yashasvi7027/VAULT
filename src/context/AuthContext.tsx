@@ -1,9 +1,8 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -13,45 +12,7 @@ import {
   isSupabaseConfigured,
   toFriendlyAuthError,
 } from '../lib/supabase';
-
-export interface AuthUserSummary {
-  id: string;
-  email: string;
-  emailConfirmedAt: string | null;
-  createdAt: string;
-}
-
-interface AuthContextValue {
-  user: AuthUserSummary | null;
-  session: Session | null;
-  loading: boolean;
-  isOfflineSession: boolean;
-  sessionExpiredNotice: string | null;
-  clearSessionExpiredNotice: () => void;
-  pendingVerificationEmail: string | null;
-  isConfigured: boolean;
-  register: (
-    email: string,
-    accountPassword: string
-  ) => Promise<{ needsEmailVerification: boolean; error?: string }>;
-  resendVerificationEmail: (
-    email: string
-  ) => Promise<{ ok: boolean; error?: string }>;
-  login: (
-    email: string,
-    accountPassword: string
-  ) => Promise<{ ok: boolean; needsVerification?: boolean; error?: string }>;
-  sendPasswordReset: (
-    email: string
-  ) => Promise<{ ok: boolean; error?: string }>;
-  updateAccountPassword: (
-    newPassword: string
-  ) => Promise<{ ok: boolean; error?: string }>;
-  logout: () => Promise<void>;
-  refreshSession: () => Promise<void>;
-}
-
-const AuthContext = createContext<AuthContextValue | null>(null);
+import { AuthReactContext, type AuthUserSummary } from './vaultHooks';
 
 const CACHED_OFFLINE_IDENTITY_KEY = 'vault_cached_identity';
 
@@ -63,6 +24,19 @@ function mapUser(user: User | null): AuthUserSummary | null {
     emailConfirmedAt: user.email_confirmed_at ?? null,
     createdAt: user.created_at,
   };
+}
+
+function isSameUserSummary(
+  a: AuthUserSummary | null,
+  b: AuthUserSummary | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.email === b.email &&
+    a.emailConfirmedAt === b.emailConfirmedAt
+  );
 }
 
 function readCachedOfflineIdentity(): AuthUserSummary | null {
@@ -99,9 +73,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [sessionExpiredNotice, setSessionExpiredNotice] = useState<
     string | null
   >(null);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [pendingVerificationEmail, setPendingVerificationEmail] = useState<
     string | null
   >(null);
+  const manualLogoutRef = useRef(false);
 
   const supabase = getSupabaseClient();
 
@@ -152,9 +128,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [supabase]);
 
   useEffect(() => {
-    void refreshSession();
+    let cancelled = false;
 
-    if (!supabase) return;
+    async function initSession() {
+      if (!supabase) {
+        if (!cancelled) setLoading(false);
+        return;
+      }
+
+      try {
+        const { data, error } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (error) {
+          if (!navigator.onLine) {
+            const cached = readCachedOfflineIdentity();
+            if (cached) {
+              setUser(cached);
+              setIsOfflineSession(true);
+              return;
+            }
+          }
+          setSession(null);
+          setUser(null);
+          return;
+        }
+
+        if (data.session) {
+          const mapped = mapUser(data.session.user);
+          setSession(data.session);
+          setUser(mapped);
+          setIsOfflineSession(false);
+          saveCachedOfflineIdentity(mapped);
+        } else if (!navigator.onLine) {
+          const cached = readCachedOfflineIdentity();
+          if (cached) {
+            setUser(cached);
+            setIsOfflineSession(true);
+          }
+        } else {
+          setSession(null);
+          setUser(null);
+          setIsOfflineSession(false);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    void initSession();
+
+    if (!supabase) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((event, nextSession) => {
@@ -162,28 +190,54 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setSession(null);
         setUser(null);
         setIsOfflineSession(false);
+        setIsPasswordRecovery(false);
         saveCachedOfflineIdentity(null);
+        if (!manualLogoutRef.current) {
+          setSessionExpiredNotice(
+            'Your cloud sign-in session expired. Please sign in again to continue syncing.'
+          );
+        }
+        manualLogoutRef.current = false;
+        return;
+      }
+
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      }
+
+      if (event === 'TOKEN_REFRESHED') {
+        if (nextSession) {
+          const mapped = mapUser(nextSession.user);
+          setSession(nextSession);
+          setUser((prev) => (isSameUserSummary(prev, mapped) ? prev : mapped));
+          setIsOfflineSession(false);
+          setSessionExpiredNotice(null);
+          saveCachedOfflineIdentity(mapped);
+        } else {
+          setSession(null);
+          setUser(null);
+          setSessionExpiredNotice(
+            'Your cloud sign-in session expired. Please sign in again to continue syncing.'
+          );
+        }
         return;
       }
 
       if (nextSession) {
         const mapped = mapUser(nextSession.user);
         setSession(nextSession);
-        setUser(mapped);
+        setUser((prev) => (isSameUserSummary(prev, mapped) ? prev : mapped));
         setIsOfflineSession(false);
         setSessionExpiredNotice(null);
         saveCachedOfflineIdentity(mapped);
-      } else if (event === 'TOKEN_REFRESHED') {
-        setSessionExpiredNotice(
-          'Your cloud sign-in session expired. Please sign in again to continue syncing.'
-        );
       }
     });
 
     return () => {
+      cancelled = true;
       subscription.unsubscribe();
     };
-  }, [supabase, refreshSession]);
+  }, [supabase]);
 
   const register = useCallback(
     async (email: string, accountPassword: string) => {
@@ -340,23 +394,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [supabase]
   );
 
-  const logout = useCallback(async () => {
-    saveCachedOfflineIdentity(null);
-    setSession(null);
-    setUser(null);
-    setIsOfflineSession(false);
-    setPendingVerificationEmail(null);
-    if (supabase) {
-      try {
-        await supabase.auth.signOut();
-      } catch {
-        // Always finish local sign-out even when offline
+  const logout = useCallback(
+    async (notice?: string) => {
+      manualLogoutRef.current = true;
+      saveCachedOfflineIdentity(null);
+      setSession(null);
+      setUser(null);
+      setIsOfflineSession(false);
+      setIsPasswordRecovery(false);
+      setPendingVerificationEmail(null);
+      setSessionExpiredNotice(notice ?? null);
+      if (supabase) {
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch {
+          // Always finish local sign-out even when offline
+        }
       }
-    }
-  }, [supabase]);
+      manualLogoutRef.current = false;
+    },
+    [supabase]
+  );
 
   const clearSessionExpiredNotice = useCallback(() => {
     setSessionExpiredNotice(null);
+  }, []);
+
+  const clearPasswordRecovery = useCallback(() => {
+    setIsPasswordRecovery(false);
   }, []);
 
   const value = useMemo(
@@ -367,6 +432,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isOfflineSession,
       sessionExpiredNotice,
       clearSessionExpiredNotice,
+      isPasswordRecovery,
+      clearPasswordRecovery,
       pendingVerificationEmail,
       isConfigured: isSupabaseConfigured,
       register,
@@ -384,6 +451,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isOfflineSession,
       sessionExpiredNotice,
       clearSessionExpiredNotice,
+      isPasswordRecovery,
+      clearPasswordRecovery,
       pendingVerificationEmail,
       register,
       resendVerificationEmail,
@@ -395,13 +464,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     ]
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
-}
-
-export function useAuth(): AuthContextValue {
-  const ctx = useContext(AuthContext);
-  if (!ctx) {
-    throw new Error('useAuth must be used inside AuthProvider');
-  }
-  return ctx;
+  return (
+    <AuthReactContext.Provider value={value}>
+      {children}
+    </AuthReactContext.Provider>
+  );
 }

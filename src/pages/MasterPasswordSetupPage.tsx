@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from 'react';
 import { AlertCircle, AlertTriangle, Eye, EyeOff, KeyRound } from 'lucide-react';
 import { Navigate, useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 import { validateMasterPasswordStrength } from '../lib/validation';
 
 export function MasterPasswordSetupPage() {

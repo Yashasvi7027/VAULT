@@ -1,6 +1,6 @@
 import { ArrowLeft, ChevronRight, PlusCircle } from 'lucide-react';
 import { Link, useParams } from 'react-router-dom';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import { CATEGORY_LIST, CATEGORY_META } from '../lib/categories';
 import type { CredentialCategory } from '../types/vault';
 

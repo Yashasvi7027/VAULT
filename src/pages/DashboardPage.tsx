@@ -11,7 +11,7 @@ import {
 import { Link, useNavigate } from 'react-router-dom';
 import { ConflictModal } from '../components/ConflictModal';
 import { VoiceControlBar } from '../components/VoiceControlBar';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import { CATEGORY_LIST, CATEGORY_META } from '../lib/categories';
 import type { DecryptedCredential } from '../types/vault';
 

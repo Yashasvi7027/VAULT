@@ -11,7 +11,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 
 const ONBOARDING_STEPS = [
   {
@@ -97,10 +97,17 @@ export function OnboardingPage() {
 
         <div className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
           <div
-            className="h-full rounded-full bg-[#0F2547] transition-all"
-            style={{
-              width: `${((stepIndex + 1) / ONBOARDING_STEPS.length) * 100}%`,
-            }}
+            className={`h-full rounded-full bg-[#0F2547] transition-all ${
+              [
+                'w-[14%]',
+                'w-[28%]',
+                'w-[42%]',
+                'w-[57%]',
+                'w-[71%]',
+                'w-[85%]',
+                'w-full',
+              ][stepIndex] ?? 'w-full'
+            }`}
           />
         </div>
 

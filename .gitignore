@@ -11,6 +11,9 @@ node_modules
 dist
 dist-ssr
 *.local
+.env
+.env.*
+!.env.example
 
 # Editor directories and files
 .vscode/*
@@ -22,20 +25,3 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
-
-# Environment secrets
-.env
-.env.*
-!.env.example
-
-# Local databases and credentials
-*.db
-*.sqlite
-*.sqlite3
-*.pem
-*.key
-
-# Build output and local state
-build/
-coverage/
-*.tsbuildinfo

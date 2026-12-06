@@ -15,8 +15,8 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ConflictModal } from '../components/ConflictModal';
 import { ReauthModal } from '../components/ReauthModal';
-import { useAccessibility } from '../context/AccessibilityContext';
-import { useVault } from '../context/VaultContext';
+import { useAccessibility } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 import { CATEGORY_META } from '../lib/categories';
 import { isSpeechSynthesisSupported, speakMessage } from '../lib/voice';
 

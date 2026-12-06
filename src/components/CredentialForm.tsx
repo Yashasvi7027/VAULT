@@ -6,7 +6,7 @@ import {
   normalizeUrlInput,
 } from '../lib/validation';
 import type { CredentialCategory, DecryptedCredential } from '../types/vault';
-import type { NewCredentialInput } from '../context/VaultContext';
+import type { NewCredentialInput } from '../context/vaultHooks';
 
 interface CredentialFormProps {
   initialValues?: Partial<NewCredentialInput>;

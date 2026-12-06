@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, ShieldAlert, Smartphone, Trash2 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 import type { DeviceSyncRecord } from '../types/vault';
 
 export function ConnectedDevicesPage() {
@@ -14,7 +14,7 @@ export function ConnectedDevicesPage() {
   } = useVault();
 
   const [devices, setDevices] = useState<DeviceSyncRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(isOnline);
   const [error, setError] = useState<string | null>(null);
   const [revokingDevice, setRevokingDevice] =
     useState<DeviceSyncRecord | null>(null);
@@ -38,8 +38,31 @@ export function ConnectedDevicesPage() {
   }, [isOnline, fetchConnectedDevices]);
 
   useEffect(() => {
-    void loadDevices();
-  }, [loadDevices]);
+    let cancelled = false;
+    async function initDevices() {
+      if (!isOnline) {
+        if (!cancelled) setLoading(false);
+        return;
+      }
+      try {
+        const list = await fetchConnectedDevices();
+        if (!cancelled) {
+          setDevices(list);
+          setError(null);
+        }
+      } catch {
+        if (!cancelled) {
+          setError('Could not load your synced devices list right now.');
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    void initDevices();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline, fetchConnectedDevices]);
 
   async function handleConfirmRevoke() {
     if (!revokingDevice) return;

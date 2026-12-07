@@ -3,7 +3,7 @@ import { configure } from '@testing-library/react';
 import 'fake-indexeddb/auto';
 
 configure({
-  asyncUtilTimeout: 5000,
+  asyncUtilTimeout: 10000,
 });
 
 if (

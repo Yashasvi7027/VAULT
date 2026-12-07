@@ -65,6 +65,14 @@ function saveCachedOfflineIdentity(user: AuthUserSummary | null): void {
   }
 }
 
+function buildAppRedirectUrl(path: string): string | undefined {
+  if (typeof window === 'undefined') return undefined;
+  const base = import.meta.env.BASE_URL || '/';
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  const cleanPath = path.replace(/^\/+/, '');
+  return `${window.location.origin}${normalizedBase}${cleanPath}`;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [user, setUser] = useState<AuthUserSummary | null>(null);
@@ -249,10 +257,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         };
       }
 
-      const redirectTo =
-        typeof window !== 'undefined'
-          ? `${window.location.origin}/verify-email`
-          : undefined;
+      const redirectTo = buildAppRedirectUrl('verify-email');
 
       const { data, error } = await supabase.auth.signUp({
         email: email.trim(),
@@ -297,10 +302,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         type: 'signup',
         email: email.trim(),
         options: {
-          emailRedirectTo:
-            typeof window !== 'undefined'
-              ? `${window.location.origin}/verify-email`
-              : undefined,
+          emailRedirectTo: buildAppRedirectUrl('verify-email'),
         },
       });
       if (error) {
@@ -361,10 +363,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { error } = await supabase.auth.resetPasswordForEmail(
         email.trim(),
         {
-          redirectTo:
-            typeof window !== 'undefined'
-              ? `${window.location.origin}/settings/account`
-              : undefined,
+          redirectTo: buildAppRedirectUrl('settings/account'),
         }
       );
       if (error) {

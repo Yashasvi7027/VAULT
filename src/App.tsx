@@ -221,7 +221,7 @@ export function VaultRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={import.meta.env.BASE_URL}>
       <AccessibilityProvider>
         <AuthProvider>
           <VaultProvider>

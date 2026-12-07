@@ -1523,10 +1523,23 @@ describe('Supabase Auth Events, Password Recovery & Revoked Device Re-login', ()
     view.unmount();
     rpcCalls.length = 0;
     const view2 = renderApp(['/unlock'], realAdapter);
-    await user.type(
-      await screen.findByLabelText(/^Master password$/i),
-      'RemoteRotatedPass33!'
-    );
+    const unlockInputField = await screen.findByLabelText(/^Master password$/i);
+    expect(unlockInputField).toHaveAttribute('autocomplete', 'off');
+    expect(unlockInputField).toHaveAttribute('name', 'vault-master-password');
+
+    // Old Master Password fails against cloud v2 AND shows remote-rotation notice
+    await user.type(unlockInputField, 'RotatedMasterPass22!');
+    await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
+    expect(
+      await screen.findByText(/Incorrect master password/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Master Password was updated on another device/i)
+    ).toBeInTheDocument();
+
+    const retryUnlockInput = screen.getByLabelText(/^Master password$/i);
+    await user.clear(retryUnlockInput);
+    await user.type(retryUnlockInput, 'RemoteRotatedPass33!');
     await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
     await screen.findByRole('heading', { name: /Your Password Vault/i });
 
@@ -2062,7 +2075,7 @@ describe('Supabase Auth Events, Password Recovery & Revoked Device Re-login', ()
     );
 
     // Clicking Sync Now retries the failed upload cleanly without duplicates or lost data
-    await user.click(screen.getByRole('button', { name: /Sync Now/i }));
+    await user.click(await screen.findByRole('button', { name: /Sync Now/i }));
     await screen.findByText(/All Passwords Are Up to Date/i);
 
     // Cloud MUST have ONLY Cloud Entry B (preserved under sharedCollisionId) and re-minted Local Entry A — NEVER the purged VEK_A tombstone!

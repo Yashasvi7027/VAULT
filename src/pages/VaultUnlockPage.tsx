@@ -174,10 +174,11 @@ export function VaultUnlockPage() {
             <div className="relative mt-2">
               <input
                 id="unlock-master-password"
+                name="vault-master-password"
                 type={showPassword ? 'text' : 'password'}
                 required
                 autoFocus
-                autoComplete="current-password"
+                autoComplete="off"
                 value={masterPassword}
                 onChange={(e) => setMasterPassword(e.target.value)}
                 className="min-h-[52px] w-full rounded-xl border border-slate-300 bg-white px-4 pr-24 text-base text-slate-900 focus:border-blue-600"

@@ -102,7 +102,33 @@ export async function unlockVaultKey(
   metadata: VaultMetadataRecord,
   userId: string
 ): Promise<CryptoKey> {
-  const salt = base64ToBytes(metadata.keyDerivationSalt);
+  if (
+    !metadata?.keyDerivationSalt ||
+    !metadata?.wrappedVaultKey ||
+    !metadata?.keyWrapNonce ||
+    !metadata?.keyDerivationParameters ||
+    !Number.isInteger(metadata.encryptionVersion) ||
+    metadata.encryptionVersion < 1
+  ) {
+    throw new Error(
+      'Your saved vault key metadata is incomplete or corrupted and cannot be unlocked safely.'
+    );
+  }
+
+  let salt: Uint8Array;
+  try {
+    salt = base64ToBytes(metadata.keyDerivationSalt);
+    const nonceBytes = base64ToBytes(metadata.keyWrapNonce);
+    const wrappedBytes = base64ToBytes(metadata.wrappedVaultKey);
+    if (nonceBytes.byteLength !== 12 || wrappedBytes.byteLength < 17) {
+      throw new Error('Malformed metadata lengths');
+    }
+  } catch {
+    throw new Error(
+      'Your saved vault key metadata is malformed or corrupted and cannot be unlocked safely.'
+    );
+  }
+
   let kekBytes: Uint8Array | null = null;
   let rawVek: Uint8Array | null = null;
 

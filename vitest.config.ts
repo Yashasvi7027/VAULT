@@ -8,6 +8,6 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./src/test/setup.ts'],
     testTimeout: 30000,
-    maxWorkers: process.env.CI ? 2 : undefined,
+    fileParallelism: !process.env.CI,
   },
 });

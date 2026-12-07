@@ -464,6 +464,11 @@ export function VaultProvider({
           'Your vault key settings have a conflict from another device that needs your review.',
           { tone: 'info' }
         );
+      } else if (result.metadataUpdatedFromCloud) {
+        announce(
+          'Your Master Password was updated on another device and synced here. Use your updated Master Password next time you unlock.',
+          { tone: 'info' }
+        );
       }
 
       return { status: 'completed', result };
@@ -633,11 +638,8 @@ export function VaultProvider({
             if (!meta) {
               await vaultDb.vaultMetadata.put(mapped);
               meta = mapped;
-            } else if (
-              meta.syncStatus === 'pending' ||
-              meta.syncStatus === 'conflict'
-            ) {
-              // Never overwrite pending local metadata; flag conflict if cloud version diverged
+            } else if (meta.syncStatus !== 'synced') {
+              // Never overwrite pending, offline, failed, or conflicted local metadata; flag conflict if cloud version diverged
               if (
                 (remoteMeta.metadata_version ?? 1) !==
                 (meta.baseRemoteVersion ?? 0)
@@ -656,6 +658,9 @@ export function VaultProvider({
               // Authoritative ordering by metadata_version only (never updated_at)
               await vaultDb.vaultMetadata.put(mapped);
               meta = mapped;
+              setLockReason(
+                'Your Master Password was updated on another device. Enter your updated Master Password to unlock.'
+              );
             }
           }
         } catch (err) {

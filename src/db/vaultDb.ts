@@ -229,10 +229,11 @@ export async function commitIndependentSetupMerge(
   const now = new Date().toISOString();
   await db.transaction(
     'rw',
-    [db.vaultMetadata, db.vaultEntries, db.syncQueue],
+    [db.vaultMetadata, db.vaultEntries, db.syncQueue, db.entryUsageStats],
     async () => {
       for (const tombstoneId of params.tombstoneIdsToPurge) {
         await db.vaultEntries.delete(tombstoneId);
+        await db.entryUsageStats.delete(tombstoneId);
         await db.syncQueue
           .where('entryId')
           .equals(tombstoneId)
@@ -242,6 +243,11 @@ export async function commitIndependentSetupMerge(
 
       for (const { replaceFromId, entry } of params.preparedEntries) {
         if (replaceFromId !== entry.id) {
+          const oldStat = await db.entryUsageStats.get(replaceFromId);
+          if (oldStat) {
+            await db.entryUsageStats.put({ ...oldStat, entryId: entry.id });
+            await db.entryUsageStats.delete(replaceFromId);
+          }
           await db.vaultEntries.delete(replaceFromId);
           await db.syncQueue
             .where('entryId')

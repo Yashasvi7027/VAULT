@@ -325,6 +325,7 @@ export interface SyncRunResult {
   pendingCount: number;
   deviceRevoked: boolean;
   metadataConflict: boolean;
+  metadataUpdatedFromCloud?: boolean;
   errorMessage: string | null;
   syncedAt: string | null;
 }
@@ -420,6 +421,7 @@ export async function runCloudSync(
 
     // 2. Sync vault_metadata using authoritative metadata_version ordering (never timestamps)
     let metadataConflict = false;
+    let metadataUpdatedFromCloud = false;
     const localMeta = await db.vaultMetadata.get(userId);
     const remoteMeta = await cloud.fetchVaultMetadata(userId, deviceAuth);
 
@@ -473,6 +475,9 @@ export async function runCloudSync(
       const remoteVersion = remoteMeta.metadata_version ?? 1;
       const localVersion = localMeta?.metadataVersion ?? 0;
       if (!localMeta || remoteVersion > localVersion) {
+        if (localMeta && remoteVersion > localVersion) {
+          metadataUpdatedFromCloud = true;
+        }
         await db.vaultMetadata.put(mapRemoteMetadataToLocal(remoteMeta));
       }
     }
@@ -714,6 +719,7 @@ export async function runCloudSync(
       pendingCount,
       deviceRevoked: false,
       metadataConflict,
+      metadataUpdatedFromCloud,
       errorMessage: firstItemError,
       syncedAt: itemFailures === 0 ? nowIso : null,
     };

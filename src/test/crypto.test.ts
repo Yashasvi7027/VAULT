@@ -84,6 +84,29 @@ describe('VAULT End-to-End Cryptography', () => {
     await expect(
       unlockVaultKey('WrongMasterPassword1!', metadata, userId)
     ).rejects.toThrow(/Incorrect master password/i);
+
+    // Malformed metadata must NOT be reported as an incorrect password
+    await expect(
+      unlockVaultKey(
+        masterPassword,
+        { ...metadata, keyWrapNonce: bytesToBase64(new Uint8Array(8)) },
+        userId
+      )
+    ).rejects.toThrow(/malformed or corrupted/i);
+    await expect(
+      unlockVaultKey(
+        masterPassword,
+        { ...metadata, keyWrapNonce: '!!!not-base64!!!' },
+        userId
+      )
+    ).rejects.toThrow(/malformed or corrupted/i);
+    await expect(
+      unlockVaultKey(
+        masterPassword,
+        { ...metadata, encryptionVersion: 0 },
+        userId
+      )
+    ).rejects.toThrow(/incomplete or corrupted/i);
   });
 
   it('rejects tampered ciphertext and mismatched record/user AAD bindings', async () => {

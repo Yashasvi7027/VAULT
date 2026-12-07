@@ -197,6 +197,7 @@ describe('VAULT End-to-End UI Flows', () => {
   beforeEach(async () => {
     currentSession = mockSession;
     localStorage.clear();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     await Promise.all([
       vaultDb.vaultEntries.clear(),
       vaultDb.syncQueue.clear(),
@@ -215,7 +216,7 @@ describe('VAULT End-to-End UI Flows', () => {
       configurable: true,
     });
 
-    renderFullApp(['/setup-master-password']);
+    const { unmount } = renderFullApp(['/setup-master-password']);
 
     // Wait for Master Password Setup screen
     const masterInput = await screen.findByLabelText(/^Master password$/i);
@@ -298,10 +299,10 @@ describe('VAULT End-to-End UI Flows', () => {
     await user.clear(titleEdit);
     await user.type(titleEdit, 'Home Insurance Updated');
     await user.click(screen.getByRole('button', { name: /Save Changes/i }));
-    await screen.findByRole('heading', { name: /Home Insurance Updated/i });
+    await screen.findByRole('heading', { name: /^Home Insurance Updated$/i });
 
     // Delete credential and verify scrubbed tombstone in IndexedDB
-    await user.click(screen.getByRole('button', { name: /Delete/i }));
+    await user.click(await screen.findByRole('button', { name: /Delete/i }));
     await user.click(
       screen.getByRole('button', { name: /Yes, Delete Password/i })
     );
@@ -310,6 +311,7 @@ describe('VAULT End-to-End UI Flows', () => {
     const allStored = await vaultDb.vaultEntries.toArray();
     expect(allStored).toHaveLength(1);
     expect(allStored[0].deletedAt).not.toBeNull();
+    unmount();
   });
 
   it('supports Backup & Restore UI, Unlock failure & success, Conflict Resolution UI, and PWA update banner', async () => {
@@ -318,6 +320,7 @@ describe('VAULT End-to-End UI Flows', () => {
     const { unmount } = renderFullApp(['/setup-master-password'], cloud);
 
     // Setup vault & add one credential
+    await screen.findByRole('heading', { name: /Create Your Master Password/i });
     await user.type(
       await screen.findByLabelText(/^Master password$/i),
       'GardenPath55!'

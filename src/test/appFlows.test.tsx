@@ -396,13 +396,14 @@ describe('VAULT End-to-End UI Flows', () => {
     await user.click(
       screen.getByRole('button', { name: /Yes, Delete Password/i })
     );
+    await screen.findByRole('heading', { name: /My Vault/i });
 
     await user.click(screen.getByRole('link', { name: /Settings/i }));
     await user.click(
       await screen.findByRole('link', { name: /Backup & Restore/i })
     );
 
-    const fileInput = screen.getByLabelText(/1\. Choose your backup file/i);
+    const fileInput = await screen.findByLabelText(/1\. Choose your backup file/i);
     const backupFile = new File([capturedBackupJson], 'backup.vault.json', {
       type: 'application/json',
     });

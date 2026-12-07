@@ -2227,7 +2227,7 @@ describe('Supabase Auth Events, Password Recovery & Revoked Device Re-login', ()
     const devBefore = await getOrCreateDeviceState(vaultDb, mockUser.id);
     expect(devBefore).toBeDefined();
 
-    renderApp(['/unlock'], revokedOnMergeAdapter);
+    const view2 = renderApp(['/unlock'], revokedOnMergeAdapter);
     await user.type(
       await screen.findByLabelText(/^Master password$/i),
       'LocalRevokeA1!'
@@ -2235,7 +2235,9 @@ describe('Supabase Auth Events, Password Recovery & Revoked Device Re-login', ()
     await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
     await screen.findByRole('heading', { name: /Your Password Vault/i });
 
-    await user.click(await screen.findByRole('link', { name: /Sync/i }));
+    await user.click(
+      await screen.findByRole('link', { name: /Sync|Conflict|needs review/i })
+    );
     await screen.findByRole('heading', {
       name: /Two Separate Vaults Created Offline/i,
     });
@@ -2251,5 +2253,6 @@ describe('Supabase Auth Events, Password Recovery & Revoked Device Re-login', ()
 
     await screen.findByRole('heading', { name: /Sign In to VAULT/i });
     expect(await vaultDb.deviceState.get(mockUser.id)).toBeUndefined();
+    view2.unmount();
   });
 });

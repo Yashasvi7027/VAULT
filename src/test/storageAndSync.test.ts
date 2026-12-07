@@ -1,8 +1,10 @@
+import Dexie from 'dexie';
 import { describe, expect, it } from 'vitest';
 import {
   createVaultKeyBundle,
   decryptCredentialPayload,
   encryptCredentialPayload,
+  rewrapVaultKey,
   unlockVaultKey,
 } from '../crypto/vaultCrypto';
 import {
@@ -15,6 +17,7 @@ import {
   resolveEntryConflict,
   runCloudSync,
   type CloudVaultAdapter,
+  type MetadataUpsertResult,
   type RemoteDeviceRow,
   type RemoteVaultEntryRow,
   type RemoteVaultMetadataRow,
@@ -46,20 +49,49 @@ class InMemorySupabaseCloud implements CloudVaultAdapter {
 
   async upsertVaultMetadata(
     metadata: VaultMetadataRecord
-  ): Promise<RemoteVaultMetadataRow> {
-    const row: RemoteVaultMetadataRow = {
-      id: metadata.id,
-      user_id: metadata.userId,
+  ): Promise<MetadataUpsertResult> {
+    const existing = this.metadataByUser.get(metadata.userId);
+    const expectedBase = metadata.baseRemoteVersion ?? 0;
+
+    if (!existing) {
+      if (expectedBase !== 0) {
+        throw new Error(
+          'METADATA_VERSION_INVALID: Initial vault setup requires expected base version 0.'
+        );
+      }
+      const created: RemoteVaultMetadataRow = {
+        id: metadata.id,
+        user_id: metadata.userId,
+        wrapped_vault_key: metadata.wrappedVaultKey,
+        key_wrap_nonce: metadata.keyWrapNonce,
+        key_derivation_salt: metadata.keyDerivationSalt,
+        key_derivation_parameters: metadata.keyDerivationParameters,
+        encryption_version: metadata.encryptionVersion,
+        metadata_version: 1,
+        created_at: metadata.createdAt,
+        updated_at: metadata.updatedAt,
+      };
+      this.metadataByUser.set(metadata.userId, created);
+      return { status: 'synced', metadata: created };
+    }
+
+    // Exact equality check matching 003_vault_metadata_optimistic_concurrency.sql
+    if (expectedBase !== existing.metadata_version) {
+      return { status: 'conflict', metadata: existing };
+    }
+
+    const updated: RemoteVaultMetadataRow = {
+      ...existing,
       wrapped_vault_key: metadata.wrappedVaultKey,
       key_wrap_nonce: metadata.keyWrapNonce,
       key_derivation_salt: metadata.keyDerivationSalt,
       key_derivation_parameters: metadata.keyDerivationParameters,
       encryption_version: metadata.encryptionVersion,
-      created_at: metadata.createdAt,
+      metadata_version: existing.metadata_version + 1,
       updated_at: metadata.updatedAt,
     };
-    this.metadataByUser.set(metadata.userId, row);
-    return row;
+    this.metadataByUser.set(metadata.userId, updated);
+    return { status: 'synced', metadata: updated };
   }
 
   async fetchAllEntries(userId: string): Promise<RemoteVaultEntryRow[]> {
@@ -468,5 +500,251 @@ describe('Hybrid IndexedDB + Cloud Synchronization Engine', () => {
     // Syncing Device B again keeps it deleted
     await runCloudSync(dbB, cloud, userId, true);
     expect(await getLocalEntriesForUser(dbB, userId, false)).toHaveLength(0);
+  });
+
+  it('rejects stale offline vault_metadata rotations, handles simultaneous rotations, and orders by metadata_version instead of timestamps', async () => {
+    const userId = 'user-meta-occ-1';
+    const cloud = new InMemorySupabaseCloud();
+    const dbA = new VaultDatabase(`test_meta_a_${crypto.randomUUID()}`);
+    const dbB = new VaultDatabase(`test_meta_b_${crypto.randomUUID()}`);
+
+    const { metadata: initialMeta } = await createVaultKeyBundle(
+      'InitialMaster1!',
+      userId,
+      FAST_TEST_KDF
+    );
+    await dbA.vaultMetadata.put(initialMeta);
+
+    // Sync v1 to both devices
+    expect((await runCloudSync(dbA, cloud, userId, true)).overallStatus).toBe(
+      'synced'
+    );
+    expect((await runCloudSync(dbB, cloud, userId, true)).overallStatus).toBe(
+      'synced'
+    );
+    expect((await dbA.vaultMetadata.get(userId))?.metadataVersion).toBe(1);
+    expect((await dbB.vaultMetadata.get(userId))?.metadataVersion).toBe(1);
+
+    // Device B rotates Master Password first (cloud becomes v2), with an older timestamp
+    // to verify metadata_version (NOT updated_at) is authoritative
+    const metaB1 = (await dbB.vaultMetadata.get(userId))!;
+    const rotB = await rewrapVaultKey(
+      'InitialMaster1!',
+      'DeviceBMaster2!',
+      metaB1,
+      userId,
+      FAST_TEST_KDF
+    );
+    const metaBWithOlderTs: VaultMetadataRecord = {
+      ...rotB.metadata,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+    const resB = await cloud.upsertVaultMetadata(metaBWithOlderTs);
+    expect(resB.status).toBe('synced');
+    expect(resB.metadata.metadata_version).toBe(2);
+
+    // Device A offline rotates Master Password expecting baseRemoteVersion = 1, even with a newer timestamp
+    const metaA1 = (await dbA.vaultMetadata.get(userId))!;
+    const rotA = await rewrapVaultKey(
+      'InitialMaster1!',
+      'DeviceAMaster2!',
+      metaA1,
+      userId,
+      FAST_TEST_KDF
+    );
+    // Even if client tries passing spoofed metadataVersion 99, server ignores it
+    await dbA.vaultMetadata.put({
+      ...rotA.metadata,
+      metadataVersion: 99,
+      updatedAt: '2099-01-01T00:00:00.000Z',
+    });
+
+    // When Device A reconnects, runCloudSync MUST detect conflict and refuse overwriting v2
+    const syncA = await runCloudSync(dbA, cloud, userId, true);
+    expect(syncA.metadataConflict).toBe(true);
+    expect(syncA.overallStatus).toBe('conflict');
+    expect((await cloud.fetchVaultMetadata(userId))?.metadata_version).toBe(2);
+    expect(
+      (await cloud.fetchVaultMetadata(userId))?.wrapped_vault_key
+    ).toBe(resB.metadata.wrapped_vault_key);
+
+    const localAfterConflict = (await dbA.vaultMetadata.get(userId))!;
+    expect(localAfterConflict.syncStatus).toBe('conflict');
+    expect(localAfterConflict.conflictRemoteMetadata?.metadataVersion).toBe(2);
+
+    // Simultaneous rotation attempt on two synced v2 devices: first succeeds (v3), second conflicts
+    const rotSim1 = await rewrapVaultKey(
+      'DeviceBMaster2!',
+      'SimMasterOne3!',
+      mapRemoteMetadataToLocal(resB.metadata),
+      userId,
+      FAST_TEST_KDF
+    );
+    const rotSim2 = await rewrapVaultKey(
+      'DeviceBMaster2!',
+      'SimMasterTwo3!',
+      mapRemoteMetadataToLocal(resB.metadata),
+      userId,
+      FAST_TEST_KDF
+    );
+    const [sim1, sim2] = await Promise.all([
+      cloud.upsertVaultMetadata(rotSim1.metadata),
+      cloud.upsertVaultMetadata(rotSim2.metadata),
+    ]);
+    expect([sim1.status, sim2.status].sort()).toEqual(['conflict', 'synced']);
+    expect((await cloud.fetchVaultMetadata(userId))?.metadata_version).toBe(3);
+
+    // Non-zero initial setup with invalid baseRemoteVersion must fail server validation
+    const otherDb = cloud;
+    await expect(
+      otherDb.upsertVaultMetadata({
+        ...initialMeta,
+        userId: 'brand-new-user',
+        baseRemoteVersion: 5,
+      })
+    ).rejects.toThrow('METADATA_VERSION_INVALID');
+  });
+
+  it('upgrades Dexie v2 schema to v3 safely while preserving entries, indexes, and pending vs synced metadata lineage', async () => {
+    const dbName = `test_dexie_v2_to_v3_${crypto.randomUUID()}`;
+    const syncedUser = 'user-v2-synced';
+    const pendingUser = 'user-v2-pending';
+
+    const { vaultKey: syncedKey, metadata: syncedMeta } =
+      await createVaultKeyBundle('SyncedV2Master1!', syncedUser, FAST_TEST_KDF);
+    const { metadata: pendingMeta } = await createVaultKeyBundle(
+      'PendingV2Master1!',
+      pendingUser,
+      FAST_TEST_KDF
+    );
+
+    const entryId = crypto.randomUUID();
+    const enc = await encryptCredentialPayload(syncedKey, syncedUser, entryId, {
+      title: 'Legacy v2 Entry',
+      url: 'https://legacy.example',
+      username: 'legacy@example.com',
+      password: 'LegacyPassword9!',
+      category: 'Banking',
+      notes: 'Stored under Dexie v2',
+      accessCount: 3,
+      lastAccessedAt: '2026-11-15T12:00:00.000Z',
+    });
+
+    // 1. Seed a genuine Dexie v2 database (legacy records lack metadataVersion/baseRemoteVersion/conflictRemoteMetadata)
+    const legacyDb = new Dexie(dbName);
+    legacyDb.version(1).stores({
+      vaultEntries: '&id, userId, updatedAt, syncStatus, deletedAt',
+      syncQueue: '++id, entryId, userId, queuedAt',
+      vaultMetadata: '&userId, id',
+      deviceState: '&userId, deviceIdentifier',
+      userPreferences: '&userId',
+    });
+    legacyDb.version(2).stores({
+      vaultEntries: '&id, userId, updatedAt, syncStatus, deletedAt',
+      syncQueue: '++id, entryId, userId, queuedAt',
+      vaultMetadata: '&userId, id',
+      deviceState: '&userId, deviceIdentifier',
+      userPreferences: '&userId',
+      entryUsageStats: '&entryId, userId',
+    });
+
+    await legacyDb.open();
+    const {
+      metadataVersion: _m1,
+      baseRemoteVersion: _b1,
+      conflictRemoteMetadata: _c1,
+      ...legacySyncedMeta
+    } = syncedMeta;
+    const {
+      metadataVersion: _m2,
+      baseRemoteVersion: _b2,
+      conflictRemoteMetadata: _c2,
+      ...legacyPendingMeta
+    } = pendingMeta;
+
+    await legacyDb.table('vaultMetadata').bulkPut([
+      { ...legacySyncedMeta, syncStatus: 'synced' },
+      { ...legacyPendingMeta, syncStatus: 'pending' },
+    ]);
+    await legacyDb.table('vaultEntries').put({
+      id: entryId,
+      userId: syncedUser,
+      encryptedPayload: enc.encryptedPayload,
+      encryptionNonce: enc.encryptionNonce,
+      recordVersion: 2,
+      baseRemoteVersion: 2,
+      createdAt: '2026-11-01T10:00:00.000Z',
+      updatedAt: '2026-11-15T12:00:00.000Z',
+      deletedAt: null,
+      syncStatus: 'synced',
+      lastSyncError: null,
+    });
+    await legacyDb.table('syncQueue').add({
+      entryId,
+      userId: pendingUser,
+      operation: 'upsert',
+      baseRemoteVersion: 0,
+      queuedAt: '2026-11-16T10:00:00.000Z',
+      retryCount: 1,
+      lastError: null,
+    });
+    await legacyDb.table('entryUsageStats').put({
+      entryId,
+      userId: syncedUser,
+      accessCount: 3,
+      lastAccessedAt: '2026-11-15T12:00:00.000Z',
+    });
+    legacyDb.close();
+
+    // 2. Open with production VaultDatabase (v3) to trigger real Dexie .upgrade(...)
+    const upgradedDb = new VaultDatabase(dbName);
+    try {
+      await upgradedDb.open();
+      expect(upgradedDb.verno).toBe(3);
+
+      const upgradedSynced = await upgradedDb.vaultMetadata.get(syncedUser);
+      expect(upgradedSynced?.syncStatus).toBe('synced');
+      expect(upgradedSynced?.metadataVersion).toBe(1);
+      expect(upgradedSynced?.baseRemoteVersion).toBe(1);
+      expect(upgradedSynced?.conflictRemoteMetadata).toBeNull();
+      expect(upgradedSynced?.wrappedVaultKey).toBe(syncedMeta.wrappedVaultKey);
+
+      const upgradedPending = await upgradedDb.vaultMetadata.get(pendingUser);
+      expect(upgradedPending?.syncStatus).toBe('pending');
+      expect(upgradedPending?.metadataVersion).toBe(1);
+      expect(upgradedPending?.baseRemoteVersion).toBe(0);
+      expect(upgradedPending?.conflictRemoteMetadata).toBeNull();
+      expect(upgradedPending?.wrappedVaultKey).toBe(
+        pendingMeta.wrappedVaultKey
+      );
+
+      // Indexed queries & surviving entries/stats/queue rows remain intact
+      const preservedEntries = await upgradedDb.vaultEntries
+        .where('userId')
+        .equals(syncedUser)
+        .toArray();
+      expect(preservedEntries).toHaveLength(1);
+      const decrypted = await decryptCredentialPayload(
+        syncedKey,
+        syncedUser,
+        entryId,
+        preservedEntries[0].encryptedPayload,
+        preservedEntries[0].encryptionNonce
+      );
+      expect(decrypted.password).toBe('LegacyPassword9!');
+
+      expect(
+        await upgradedDb.syncQueue.where('userId').equals(pendingUser).count()
+      ).toBe(1);
+      expect(
+        await upgradedDb.entryUsageStats
+          .where('userId')
+          .equals(syncedUser)
+          .count()
+      ).toBe(1);
+    } finally {
+      upgradedDb.close();
+      await Dexie.delete(dbName);
+    }
   });
 });

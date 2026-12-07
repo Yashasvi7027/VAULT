@@ -8,8 +8,8 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { Link, Navigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;

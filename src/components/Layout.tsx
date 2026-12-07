@@ -17,9 +17,9 @@ import {
   X,
 } from 'lucide-react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
-import { useAccessibility } from '../context/AccessibilityContext';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAccessibility } from '../context/vaultHooks';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 import { usePwaUpdate } from '../lib/pwa';
 import { SyncBadge } from './SyncBadge';
 

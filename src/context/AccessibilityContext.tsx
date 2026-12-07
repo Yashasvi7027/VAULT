@@ -1,43 +1,15 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useState,
   type ReactNode,
 } from 'react';
 import { speakMessage, stopSpeaking } from '../lib/voice';
-
-interface ToastNotification {
-  id: string;
-  message: string;
-  tone: 'success' | 'info' | 'error';
-}
-
-interface AccessibilityContextValue {
-  largeText: boolean;
-  setLargeText: (enabled: boolean) => void;
-  voiceGuidance: boolean;
-  setVoiceGuidance: (enabled: boolean) => void;
-  announcement: string;
-  toasts: ToastNotification[];
-  announce: (
-    message: string,
-    options?: {
-      tone?: 'success' | 'info' | 'error';
-      speak?: boolean;
-      showToast?: boolean;
-    }
-  ) => void;
-  dismissToast: (id: string) => void;
-  speakGuidance: (text: string) => void;
-  stopVoice: () => void;
-}
-
-const AccessibilityContext = createContext<AccessibilityContextValue | null>(
-  null
-);
+import {
+  AccessibilityReactContext,
+  type ToastNotification,
+} from './vaultHooks';
 
 const LARGE_TEXT_KEY = 'vault_ui_large_text';
 const VOICE_GUIDANCE_KEY = 'vault_ui_voice_guidance';
@@ -163,22 +135,12 @@ export function AccessibilityProvider({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AccessibilityContext.Provider value={value}>
+    <AccessibilityReactContext.Provider value={value}>
       {children}
       {/* Screen-reader live region for polite announcements */}
       <div className="sr-only" aria-live="polite" aria-atomic="true">
         {announcement}
       </div>
-    </AccessibilityContext.Provider>
+    </AccessibilityReactContext.Provider>
   );
-}
-
-export function useAccessibility(): AccessibilityContextValue {
-  const ctx = useContext(AccessibilityContext);
-  if (!ctx) {
-    throw new Error(
-      'useAccessibility must be used inside AccessibilityProvider'
-    );
-  }
-  return ctx;
 }

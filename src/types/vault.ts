@@ -25,6 +25,16 @@ export interface KdfParameters {
   hashLength: number;
 }
 
+export interface RemoteVaultMetadataConflictSnapshot {
+  wrappedVaultKey: string;
+  keyWrapNonce: string;
+  keyDerivationSalt: string;
+  keyDerivationParameters: KdfParameters;
+  encryptionVersion: number;
+  metadataVersion: number;
+  updatedAt: string;
+}
+
 export interface VaultMetadataRecord {
   id: string;
   userId: string;
@@ -33,6 +43,9 @@ export interface VaultMetadataRecord {
   keyDerivationSalt: string;
   keyDerivationParameters: KdfParameters;
   encryptionVersion: number;
+  metadataVersion: number;
+  baseRemoteVersion: number;
+  conflictRemoteMetadata?: RemoteVaultMetadataConflictSnapshot | null;
   createdAt: string;
   updatedAt: string;
   syncStatus: SyncStatus;

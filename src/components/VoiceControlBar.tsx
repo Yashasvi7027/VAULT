@@ -5,7 +5,7 @@ import {
   isSpeechSynthesisSupported,
   listenOnceForSpeech,
 } from '../lib/voice';
-import { useAccessibility } from '../context/AccessibilityContext';
+import { useAccessibility } from '../context/vaultHooks';
 
 interface VoiceControlBarProps {
   onVoiceSearch: (query: string) => void;

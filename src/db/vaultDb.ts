@@ -9,10 +9,17 @@ import type {
 export interface LocalDeviceState {
   userId: string;
   deviceIdentifier: string;
+  deviceSecret?: string;
   deviceName: string;
   lastKnownVersion: number;
   lastSyncedAt: string | null;
   lastSyncError: string | null;
+}
+
+function generateDeviceSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export interface EntryUsageStat {
@@ -47,6 +54,27 @@ export class VaultDatabase extends Dexie {
       userPreferences: '&userId',
       entryUsageStats: '&entryId, userId',
     });
+    this.version(3)
+      .stores({
+        vaultEntries: '&id, userId, updatedAt, syncStatus, deletedAt',
+        syncQueue: '++id, entryId, userId, queuedAt',
+        vaultMetadata: '&userId, id',
+        deviceState: '&userId, deviceIdentifier',
+        userPreferences: '&userId',
+        entryUsageStats: '&entryId, userId',
+      })
+      .upgrade((tx) =>
+        tx
+          .table<VaultMetadataRecord>('vaultMetadata')
+          .toCollection()
+          .modify((meta) => {
+            meta.metadataVersion = meta.metadataVersion ?? 1;
+            meta.baseRemoteVersion =
+              meta.baseRemoteVersion ??
+              (meta.syncStatus === 'synced' ? meta.metadataVersion : 0);
+            meta.conflictRemoteMetadata = meta.conflictRemoteMetadata ?? null;
+          })
+      );
   }
 }
 
@@ -71,12 +99,21 @@ export async function getOrCreateDeviceState(
 ): Promise<LocalDeviceState> {
   const existing = await db.deviceState.get(userId);
   if (existing) {
+    if (!existing.deviceSecret) {
+      const updated: LocalDeviceState = {
+        ...existing,
+        deviceSecret: generateDeviceSecret(),
+      };
+      await db.deviceState.put(updated);
+      return updated;
+    }
     return existing;
   }
 
   const state: LocalDeviceState = {
     userId,
     deviceIdentifier: crypto.randomUUID(),
+    deviceSecret: generateDeviceSecret(),
     deviceName: detectFriendlyDeviceName(),
     lastKnownVersion: 0,
     lastSyncedAt: null,
@@ -169,6 +206,71 @@ export async function saveLocalEncryptedEntryAndQueue(
       });
     }
   });
+}
+
+export interface PreparedIndependentMergeEntry {
+  replaceFromId: string;
+  entry: LocalEncryptedEntry;
+}
+
+/**
+ * Atomically commits the prepared independent-setup merge after all crypto
+ * operations and cloud fetches have completed in memory.
+ */
+export async function commitIndependentSetupMerge(
+  db: VaultDatabase,
+  params: {
+    userId: string;
+    remoteMetadata: VaultMetadataRecord;
+    preparedEntries: PreparedIndependentMergeEntry[];
+    tombstoneIdsToPurge: string[];
+  }
+): Promise<void> {
+  const now = new Date().toISOString();
+  await db.transaction(
+    'rw',
+    [db.vaultMetadata, db.vaultEntries, db.syncQueue],
+    async () => {
+      for (const tombstoneId of params.tombstoneIdsToPurge) {
+        await db.vaultEntries.delete(tombstoneId);
+        await db.syncQueue
+          .where('entryId')
+          .equals(tombstoneId)
+          .filter((item) => item.userId === params.userId)
+          .delete();
+      }
+
+      for (const { replaceFromId, entry } of params.preparedEntries) {
+        if (replaceFromId !== entry.id) {
+          await db.vaultEntries.delete(replaceFromId);
+          await db.syncQueue
+            .where('entryId')
+            .equals(replaceFromId)
+            .filter((item) => item.userId === params.userId)
+            .delete();
+        }
+
+        await db.syncQueue
+          .where('entryId')
+          .equals(entry.id)
+          .filter((item) => item.userId === params.userId)
+          .delete();
+
+        await db.vaultEntries.put(entry);
+        await db.syncQueue.add({
+          entryId: entry.id,
+          userId: params.userId,
+          operation: 'upsert',
+          baseRemoteVersion: 0,
+          queuedAt: now,
+          retryCount: 0,
+          lastError: null,
+        });
+      }
+
+      await db.vaultMetadata.put(params.remoteMetadata);
+    }
+  );
 }
 
 export async function getLocalEntriesForUser(

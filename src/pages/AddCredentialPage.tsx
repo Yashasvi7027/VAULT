@@ -1,7 +1,7 @@
 import { ArrowLeft, PlusCircle } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
 import { CredentialForm } from '../components/CredentialForm';
-import { useVault } from '../context/VaultContext';
+import { useVault } from '../context/vaultHooks';
 
 export function AddCredentialPage() {
   const { addCredential, credentials } = useVault();

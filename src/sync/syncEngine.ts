@@ -6,6 +6,7 @@ import {
 import type {
   DeviceSyncRecord,
   KdfParameters,
+  RemoteVaultMetadataConflictSnapshot,
   SyncStatus,
   VaultMetadataRecord,
 } from '../types/vault';
@@ -18,8 +19,14 @@ export interface RemoteVaultMetadataRow {
   key_derivation_salt: string;
   key_derivation_parameters: KdfParameters;
   encryption_version: number;
+  metadata_version: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface MetadataUpsertResult {
+  status: 'synced' | 'conflict';
+  metadata: RemoteVaultMetadataRow;
 }
 
 export interface RemoteVaultEntryRow {
@@ -44,12 +51,75 @@ export interface RemoteDeviceRow {
   created_at: string;
 }
 
+export interface DeviceAuthContext {
+  deviceIdentifier: string;
+  deviceToken: string;
+  deviceName?: string;
+}
+
+function extractErrorText(err: unknown): { message: string; code: string } {
+  if (!err) return { message: '', code: '' };
+  if (err instanceof Error) {
+    return { message: err.message, code: '' };
+  }
+  if (typeof err === 'object') {
+    const obj = err as { message?: unknown; code?: unknown };
+    return {
+      message: typeof obj.message === 'string' ? obj.message : String(obj.message ?? ''),
+      code: typeof obj.code === 'string' ? obj.code : '',
+    };
+  }
+  return { message: String(err), code: '' };
+}
+
+export function isDeviceRevokedError(err: unknown): boolean {
+  const { message } = extractErrorText(err);
+  if (!message) return false;
+  const upper = message.toUpperCase();
+  return (
+    upper.includes('DEVICE_REVOKED') ||
+    upper.includes('DEVICE_AUTH_INVALID') ||
+    upper.includes('DEVICE_AUTH_MISSING') ||
+    upper.includes('SESSION_AUTH_REQUIRED') ||
+    upper.includes('REMOVED FROM YOUR TRUSTED DEVICES')
+  );
+}
+
+export function isCloudAuthorizationError(err: unknown): boolean {
+  if (isDeviceRevokedError(err)) return true;
+  const { message, code } = extractErrorText(err);
+  const upper = message.toUpperCase();
+  return (
+    code === '42501' ||
+    upper.includes('DEVICE_AUTH_REQUIRED') ||
+    upper.includes('DEVICE_NOT_REGISTERED') ||
+    upper.includes('AUTHENTICATION REQUIRED') ||
+    upper.includes('PERMISSION DENIED')
+  );
+}
+
+function requireDeviceAuth(deviceAuth?: DeviceAuthContext): DeviceAuthContext {
+  if (!deviceAuth?.deviceIdentifier || !deviceAuth?.deviceToken) {
+    throw new Error(
+      'DEVICE_AUTH_REQUIRED: Active device credentials are required for cloud sync.'
+    );
+  }
+  return deviceAuth;
+}
+
 export interface CloudVaultAdapter {
-  fetchVaultMetadata(userId: string): Promise<RemoteVaultMetadataRow | null>;
+  fetchVaultMetadata(
+    userId: string,
+    deviceAuth?: DeviceAuthContext
+  ): Promise<RemoteVaultMetadataRow | null>;
   upsertVaultMetadata(
-    metadata: VaultMetadataRecord
-  ): Promise<RemoteVaultMetadataRow>;
-  fetchAllEntries(userId: string): Promise<RemoteVaultEntryRow[]>;
+    metadata: VaultMetadataRecord,
+    deviceAuth?: DeviceAuthContext
+  ): Promise<MetadataUpsertResult>;
+  fetchAllEntries(
+    userId: string,
+    deviceAuth?: DeviceAuthContext
+  ): Promise<RemoteVaultEntryRow[]>;
   syncUpsertEntry(params: {
     id: string;
     userId: string;
@@ -58,6 +128,7 @@ export interface CloudVaultAdapter {
     expectedBaseVersion: number;
     newVersion: number;
     deletedAt: string | null;
+    deviceAuth?: DeviceAuthContext;
   }): Promise<{
     status: 'synced' | 'conflict';
     entry: RemoteVaultEntryRow;
@@ -67,61 +138,71 @@ export interface CloudVaultAdapter {
     deviceIdentifier: string;
     deviceName: string;
     lastKnownVersion: number;
+    deviceToken?: string;
   }): Promise<RemoteDeviceRow>;
-  fetchDevices(userId: string): Promise<RemoteDeviceRow[]>;
-  revokeDevice(userId: string, deviceId: string): Promise<void>;
+  fetchDevices(
+    userId: string,
+    deviceAuth?: DeviceAuthContext
+  ): Promise<RemoteDeviceRow[]>;
+  revokeDevice(
+    userId: string,
+    deviceId: string,
+    deviceAuth?: DeviceAuthContext
+  ): Promise<void>;
 }
 
 export function createSupabaseCloudAdapter(
   supabase: SupabaseClient
 ): CloudVaultAdapter {
   return {
-    async fetchVaultMetadata(userId: string) {
-      const { data, error } = await supabase
-        .from('vault_metadata')
-        .select('*')
-        .eq('user_id', userId)
-        .maybeSingle();
+    async fetchVaultMetadata(_userId: string, deviceAuth?: DeviceAuthContext) {
+      const auth = requireDeviceAuth(deviceAuth);
+      const { data, error } = await supabase.rpc('sync_fetch_vault_metadata', {
+        p_device_identifier: auth.deviceIdentifier,
+        p_device_token: auth.deviceToken,
+        p_device_name: auth.deviceName ?? 'Web Browser',
+      });
 
       if (error) throw error;
-      return data as RemoteVaultMetadataRow | null;
+      return (data ?? null) as RemoteVaultMetadataRow | null;
     },
 
-    async upsertVaultMetadata(metadata: VaultMetadataRecord) {
-      const { data, error } = await supabase
-        .from('vault_metadata')
-        .upsert(
-          {
-            id: metadata.id,
-            user_id: metadata.userId,
-            wrapped_vault_key: metadata.wrappedVaultKey,
-            key_wrap_nonce: metadata.keyWrapNonce,
-            key_derivation_salt: metadata.keyDerivationSalt,
-            key_derivation_parameters: metadata.keyDerivationParameters,
-            encryption_version: metadata.encryptionVersion,
-            updated_at: metadata.updatedAt,
-          },
-          { onConflict: 'user_id' }
-        )
-        .select('*')
-        .single();
+    async upsertVaultMetadata(
+      metadata: VaultMetadataRecord,
+      deviceAuth?: DeviceAuthContext
+    ) {
+      const auth = requireDeviceAuth(deviceAuth);
+      const { data, error } = await supabase.rpc('sync_upsert_vault_metadata', {
+        p_wrapped_vault_key: metadata.wrappedVaultKey,
+        p_key_wrap_nonce: metadata.keyWrapNonce,
+        p_key_derivation_salt: metadata.keyDerivationSalt,
+        p_key_derivation_parameters: metadata.keyDerivationParameters,
+        p_encryption_version: metadata.encryptionVersion,
+        p_updated_at: metadata.updatedAt,
+        p_expected_base_version: metadata.baseRemoteVersion ?? 0,
+        p_device_identifier: auth.deviceIdentifier,
+        p_device_token: auth.deviceToken,
+        p_device_name: auth.deviceName ?? 'Web Browser',
+      });
 
       if (error) throw error;
-      return data as RemoteVaultMetadataRow;
+      return data as MetadataUpsertResult;
     },
 
-    async fetchAllEntries(userId: string) {
-      const { data, error } = await supabase
-        .from('vault_entries')
-        .select('*')
-        .eq('user_id', userId)
-        .order('updated_at', { ascending: false });
+    async fetchAllEntries(_userId: string, deviceAuth?: DeviceAuthContext) {
+      const auth = requireDeviceAuth(deviceAuth);
+      const { data, error } = await supabase.rpc('sync_fetch_vault_entries', {
+        p_device_identifier: auth.deviceIdentifier,
+        p_device_token: auth.deviceToken,
+        p_device_name: auth.deviceName ?? 'Web Browser',
+      });
 
       if (error) throw error;
-      return (data ?? []) as RemoteVaultEntryRow[];
+      return (Array.isArray(data) ? data : []) as RemoteVaultEntryRow[];
     },
 
     async syncUpsertEntry(params) {
+      const auth = requireDeviceAuth(params.deviceAuth);
       const { data, error } = await supabase.rpc('sync_upsert_vault_entry', {
         p_id: params.id,
         p_encrypted_payload: params.encryptedPayload,
@@ -129,6 +210,9 @@ export function createSupabaseCloudAdapter(
         p_expected_base_version: params.expectedBaseVersion,
         p_new_version: params.newVersion,
         p_deleted_at: params.deletedAt,
+        p_device_identifier: auth.deviceIdentifier,
+        p_device_token: auth.deviceToken,
+        p_device_name: auth.deviceName ?? 'Web Browser',
       });
 
       if (error) throw error;
@@ -140,20 +224,17 @@ export function createSupabaseCloudAdapter(
     },
 
     async upsertDeviceSync(params) {
-      const { data, error } = await supabase
-        .from('device_sync_metadata')
-        .upsert(
-          {
-            user_id: params.userId,
-            device_identifier: params.deviceIdentifier,
-            device_name: params.deviceName,
-            last_synced_at: new Date().toISOString(),
-            last_known_version: params.lastKnownVersion,
-          },
-          { onConflict: 'user_id,device_identifier' }
-        )
-        .select('*')
-        .single();
+      if (!params.deviceToken) {
+        throw new Error(
+          'DEVICE_AUTH_REQUIRED: Active device token is required to register device sync state.'
+        );
+      }
+      const { data, error } = await supabase.rpc('sync_upsert_device', {
+        p_device_identifier: params.deviceIdentifier,
+        p_device_name: params.deviceName,
+        p_last_known_version: params.lastKnownVersion,
+        p_device_token: params.deviceToken,
+      });
 
       if (error) throw error;
       return data as RemoteDeviceRow;
@@ -170,12 +251,18 @@ export function createSupabaseCloudAdapter(
       return (data ?? []) as RemoteDeviceRow[];
     },
 
-    async revokeDevice(userId: string, deviceId: string) {
-      const { error } = await supabase
-        .from('device_sync_metadata')
-        .update({ revoked_at: new Date().toISOString() })
-        .eq('id', deviceId)
-        .eq('user_id', userId);
+    async revokeDevice(
+      _userId: string,
+      deviceId: string,
+      deviceAuth?: DeviceAuthContext
+    ) {
+      const auth = requireDeviceAuth(deviceAuth);
+      const { error } = await supabase.rpc('revoke_vault_device', {
+        p_device_id: deviceId,
+        p_caller_device_identifier: auth.deviceIdentifier,
+        p_caller_device_token: auth.deviceToken,
+        p_caller_device_name: auth.deviceName ?? 'Web Browser',
+      });
 
       if (error) throw error;
     },
@@ -185,6 +272,7 @@ export function createSupabaseCloudAdapter(
 export function mapRemoteMetadataToLocal(
   row: RemoteVaultMetadataRow
 ): VaultMetadataRecord {
+  const version = row.metadata_version ?? 1;
   return {
     id: row.id,
     userId: row.user_id,
@@ -193,9 +281,26 @@ export function mapRemoteMetadataToLocal(
     keyDerivationSalt: row.key_derivation_salt,
     keyDerivationParameters: row.key_derivation_parameters,
     encryptionVersion: row.encryption_version,
+    metadataVersion: version,
+    baseRemoteVersion: version,
+    conflictRemoteMetadata: null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     syncStatus: 'synced',
+  };
+}
+
+export function toConflictMetadataSnapshot(
+  row: RemoteVaultMetadataRow
+): RemoteVaultMetadataConflictSnapshot {
+  return {
+    wrappedVaultKey: row.wrapped_vault_key,
+    keyWrapNonce: row.key_wrap_nonce,
+    keyDerivationSalt: row.key_derivation_salt,
+    keyDerivationParameters: row.key_derivation_parameters,
+    encryptionVersion: row.encryption_version,
+    metadataVersion: row.metadata_version ?? 1,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -219,6 +324,7 @@ export interface SyncRunResult {
   conflictCount: number;
   pendingCount: number;
   deviceRevoked: boolean;
+  metadataConflict: boolean;
   errorMessage: string | null;
   syncedAt: string | null;
 }
@@ -241,6 +347,7 @@ export async function runCloudSync(
     .count();
 
   if (!isOnline) {
+    const localMeta = await db.vaultMetadata.get(userId);
     return {
       overallStatus: 'offline',
       pushedCount: 0,
@@ -248,6 +355,7 @@ export async function runCloudSync(
       conflictCount: await countConflicts(db, userId),
       pendingCount: pendingBefore,
       deviceRevoked: false,
+      metadataConflict: localMeta?.syncStatus === 'conflict',
       errorMessage: null,
       syncedAt: null,
     };
@@ -258,9 +366,14 @@ export async function runCloudSync(
 
   try {
     const deviceState = await getOrCreateDeviceState(db, userId);
+    const deviceAuth: DeviceAuthContext = {
+      deviceIdentifier: deviceState.deviceIdentifier,
+      deviceToken: deviceState.deviceSecret ?? '',
+      deviceName: deviceState.deviceName,
+    };
 
     // 1. Check whether this device was revoked from another device
-    const remoteDevices = await cloud.fetchDevices(userId);
+    const remoteDevices = await cloud.fetchDevices(userId, deviceAuth);
     const thisRemoteDevice = remoteDevices.find(
       (d) => d.device_identifier === deviceState.deviceIdentifier
     );
@@ -272,25 +385,116 @@ export async function runCloudSync(
         conflictCount: await countConflicts(db, userId),
         pendingCount: pendingBefore,
         deviceRevoked: true,
+        metadataConflict: false,
         errorMessage:
           'This device was removed from your trusted devices list. Please sign in again to re-authorize.',
         syncedAt: null,
       };
     }
 
-    // 2. Sync vault_metadata (push if local pending, otherwise pull latest)
-    const localMeta = await db.vaultMetadata.get(userId);
-    const remoteMeta = await cloud.fetchVaultMetadata(userId);
+    // 1b. Register device on first sync and verify server-side authorization
+    // before reading or writing any encrypted vault data.
+    if (!thisRemoteDevice) {
+      const registered = await cloud.upsertDeviceSync({
+        userId,
+        deviceIdentifier: deviceState.deviceIdentifier,
+        deviceName: deviceState.deviceName,
+        lastKnownVersion: deviceState.lastKnownVersion,
+        deviceToken: deviceAuth.deviceToken,
+      });
+      if (registered.revoked_at) {
+        return {
+          overallStatus: 'failed',
+          pushedCount: 0,
+          pulledCount: 0,
+          conflictCount: await countConflicts(db, userId),
+          pendingCount: pendingBefore,
+          deviceRevoked: true,
+          metadataConflict: false,
+          errorMessage:
+            'This device was removed from your trusted devices list. Please sign in again to re-authorize.',
+          syncedAt: null,
+        };
+      }
+    }
 
-    if (localMeta && (!remoteMeta || localMeta.syncStatus === 'pending')) {
-      const savedMeta = await cloud.upsertVaultMetadata(localMeta);
-      await db.vaultMetadata.put(mapRemoteMetadataToLocal(savedMeta));
+    // 2. Sync vault_metadata using authoritative metadata_version ordering (never timestamps)
+    let metadataConflict = false;
+    const localMeta = await db.vaultMetadata.get(userId);
+    const remoteMeta = await cloud.fetchVaultMetadata(userId, deviceAuth);
+
+    if (localMeta && localMeta.syncStatus === 'conflict') {
+      metadataConflict = true;
+      if (
+        remoteMeta &&
+        (remoteMeta.metadata_version ?? 1) >
+          (localMeta.conflictRemoteMetadata?.metadataVersion ?? 0)
+      ) {
+        await db.vaultMetadata.put({
+          ...localMeta,
+          conflictRemoteMetadata: toConflictMetadataSnapshot(remoteMeta),
+        });
+      }
+    } else if (
+      localMeta &&
+      (!remoteMeta ||
+        (localMeta.syncStatus !== 'synced' &&
+          localMeta.syncStatus !== 'conflict'))
+    ) {
+      const expectedBase = localMeta.baseRemoteVersion ?? 0;
+      if (remoteMeta && (remoteMeta.metadata_version ?? 1) !== expectedBase) {
+        metadataConflict = true;
+        await db.vaultMetadata.put({
+          ...localMeta,
+          syncStatus: 'conflict',
+          conflictRemoteMetadata: toConflictMetadataSnapshot(remoteMeta),
+        });
+      } else {
+        const upsertResult = await cloud.upsertVaultMetadata(
+          localMeta,
+          deviceAuth
+        );
+        if (upsertResult.status === 'synced') {
+          await db.vaultMetadata.put(
+            mapRemoteMetadataToLocal(upsertResult.metadata)
+          );
+        } else {
+          metadataConflict = true;
+          await db.vaultMetadata.put({
+            ...localMeta,
+            syncStatus: 'conflict',
+            conflictRemoteMetadata: toConflictMetadataSnapshot(
+              upsertResult.metadata
+            ),
+          });
+        }
+      }
     } else if (remoteMeta) {
-      const remoteUpdatedMs = Date.parse(remoteMeta.updated_at);
-      const localUpdatedMs = localMeta ? Date.parse(localMeta.updatedAt) : 0;
-      if (!localMeta || remoteUpdatedMs >= localUpdatedMs) {
+      const remoteVersion = remoteMeta.metadata_version ?? 1;
+      const localVersion = localMeta?.metadataVersion ?? 0;
+      if (!localMeta || remoteVersion > localVersion) {
         await db.vaultMetadata.put(mapRemoteMetadataToLocal(remoteMeta));
       }
+    }
+
+    // Never mix entries across independently initialized vaults with different VEKs
+    const currentMetaAfterStep2 = await db.vaultMetadata.get(userId);
+    if (
+      currentMetaAfterStep2?.syncStatus === 'conflict' &&
+      (currentMetaAfterStep2.baseRemoteVersion ?? 0) === 0
+    ) {
+      return {
+        overallStatus: 'conflict',
+        pushedCount: 0,
+        pulledCount: 0,
+        conflictCount: await countConflicts(db, userId),
+        pendingCount: pendingBefore,
+        deviceRevoked: false,
+        metadataConflict: true,
+        errorMessage:
+          'Two separate vaults were created offline with different encryption keys. Please review recovery in Sync Status before syncing entries.',
+        syncedAt: null,
+      };
     }
 
     // 3. Push queued local mutations (ordered oldest first)
@@ -318,6 +522,7 @@ export async function runCloudSync(
           expectedBaseVersion: item.baseRemoteVersion,
           newVersion: localEntry.recordVersion,
           deletedAt: localEntry.deletedAt,
+          deviceAuth,
         });
 
         if (result.status === 'synced') {
@@ -355,6 +560,9 @@ export async function runCloudSync(
           }
         }
       } catch (itemErr) {
+        if (isDeviceRevokedError(itemErr)) {
+          throw itemErr;
+        }
         itemFailures++;
         const itemMessage =
           itemErr instanceof Error && itemErr.message
@@ -377,7 +585,7 @@ export async function runCloudSync(
     }
 
     // 4. Pull remote entries & merge safely
-    const remoteEntries = await cloud.fetchAllEntries(userId);
+    const remoteEntries = await cloud.fetchAllEntries(userId, deviceAuth);
     const remainingQueue = await db.syncQueue
       .where('userId')
       .equals(userId)
@@ -478,6 +686,7 @@ export async function runCloudSync(
       deviceIdentifier: deviceState.deviceIdentifier,
       deviceName: deviceState.deviceName,
       lastKnownVersion: maxKnownVersion,
+      deviceToken: deviceAuth.deviceToken,
     });
 
     await db.deviceState.update(userId, {
@@ -493,7 +702,7 @@ export async function runCloudSync(
       .count();
 
     let overallStatus: SyncStatus = 'synced';
-    if (conflictCount > 0) overallStatus = 'conflict';
+    if (conflictCount > 0 || metadataConflict) overallStatus = 'conflict';
     else if (itemFailures > 0) overallStatus = 'failed';
     else if (pendingCount > 0) overallStatus = 'pending';
 
@@ -504,14 +713,22 @@ export async function runCloudSync(
       conflictCount,
       pendingCount,
       deviceRevoked: false,
+      metadataConflict,
       errorMessage: firstItemError,
       syncedAt: itemFailures === 0 ? nowIso : null,
     };
   } catch (err) {
-    const message =
+    const revoked = isDeviceRevokedError(err);
+    const rawMessage =
       err instanceof Error && err.message
         ? err.message
-        : 'Could not complete cloud sync right now. Your changes are safely saved on this device.';
+        : err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message ?? '')
+        : '';
+    const message = revoked
+      ? 'This device was removed from your trusted devices list. Please sign in again to re-authorize.'
+      : rawMessage ||
+        'Could not complete cloud sync right now. Your changes are safely saved on this device.';
 
     const pendingCount = await db.syncQueue
       .where('userId')
@@ -519,18 +736,21 @@ export async function runCloudSync(
       .count();
     const conflictCount = await countConflicts(db, userId);
 
-    await db.deviceState
-      .where('userId')
-      .equals(userId)
-      .modify({ lastSyncError: message });
+    if (!revoked) {
+      await db.deviceState
+        .where('userId')
+        .equals(userId)
+        .modify({ lastSyncError: message });
+    }
 
     return {
-      overallStatus: isOnline ? 'failed' : 'offline',
+      overallStatus: revoked ? 'failed' : isOnline ? 'failed' : 'offline',
       pushedCount,
       pulledCount,
       conflictCount,
       pendingCount,
-      deviceRevoked: false,
+      deviceRevoked: revoked,
+      metadataConflict: false,
       errorMessage: message,
       syncedAt: null,
     };

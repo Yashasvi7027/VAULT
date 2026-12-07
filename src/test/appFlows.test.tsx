@@ -6,17 +6,26 @@ import { VaultRoutes } from '../App';
 import { AccessibilityProvider } from '../context/AccessibilityContext';
 import { AuthProvider } from '../context/AuthContext';
 import { VaultProvider } from '../context/VaultContext';
-import { encryptCredentialPayload } from '../crypto/vaultCrypto';
 import {
+  createEncryptedBackup,
+  createVaultKeyBundle,
+  decryptCredentialPayload,
+  encryptCredentialPayload,
+  encryptTombstonePayload,
+} from '../crypto/vaultCrypto';
+import {
+  createDefaultPreferences,
   saveLocalEncryptedEntryAndQueue,
+  saveUserPreferences,
   vaultDb,
 } from '../db/vaultDb';
 import { notifyPwaNeedRefresh } from '../lib/pwa';
-import type {
-  CloudVaultAdapter,
-  RemoteDeviceRow,
-  RemoteVaultEntryRow,
-  RemoteVaultMetadataRow,
+import {
+  mapRemoteMetadataToLocal,
+  type CloudVaultAdapter,
+  type RemoteDeviceRow,
+  type RemoteVaultEntryRow,
+  type RemoteVaultMetadataRow,
 } from '../sync/syncEngine';
 import type { VaultMetadataRecord } from '../types/vault';
 
@@ -97,18 +106,20 @@ function createTestCloudAdapter(): CloudVaultAdapter {
       return metadata;
     },
     async upsertVaultMetadata(m: VaultMetadataRecord) {
+      const nextVersion = metadata ? metadata.metadata_version + 1 : 1;
       metadata = {
-        id: m.id,
+        id: metadata?.id ?? m.id,
         user_id: m.userId,
         wrapped_vault_key: m.wrappedVaultKey,
         key_wrap_nonce: m.keyWrapNonce,
         key_derivation_salt: m.keyDerivationSalt,
         key_derivation_parameters: m.keyDerivationParameters,
         encryption_version: m.encryptionVersion,
-        created_at: m.createdAt,
+        metadata_version: nextVersion,
+        created_at: metadata?.created_at ?? m.createdAt,
         updated_at: m.updatedAt,
       };
-      return metadata;
+      return { status: 'synced' as const, metadata };
     },
     async fetchAllEntries(userId: string) {
       return Array.from(entries.values()).filter((e) => e.user_id === userId);
@@ -400,6 +411,15 @@ describe('VAULT End-to-End UI Flows', () => {
     await user.click(
       screen.getByRole('button', { name: /Restore Passwords/i })
     );
+
+    // Since Library Card was previously deleted, VAULT asks for confirmation first
+    await screen.findByText(/Some passwords in this backup were deleted earlier/i);
+    const restoreCheckbox = screen.getByRole('checkbox', {
+      name: /Restore “Library Card”/i,
+    });
+    expect(restoreCheckbox).not.toBeChecked();
+    await user.click(restoreCheckbox);
+    await user.click(screen.getByRole('button', { name: /Confirm Restore/i }));
     await screen.findByText(/Restored 1 password/i);
 
     // Lock vault manually and test wrong vs right unlock
@@ -538,7 +558,408 @@ describe('VAULT End-to-End UI Flows', () => {
 
     await screen.findByRole('heading', { name: /Unlock Your Vault/i });
     expect(
-      screen.getByText(/locked automatically because there was no activity/i)
-    ).toBeInTheDocument();
+      screen.getAllByText(/locked automatically because there was no activity/i)
+        .length
+    ).toBeGreaterThanOrEqual(1);
+  });
+
+  it('supports account registration, sign out, and sign back in with separate master password unlock', async () => {
+    const user = userEvent.setup();
+    const cloud = createTestCloudAdapter();
+    currentSession = null;
+
+    renderFullApp(['/register'], cloud);
+
+    await user.type(
+      await screen.findByLabelText(/Email address/i),
+      'grandma@example.com'
+    );
+    await user.type(
+      screen.getByLabelText(/^Account sign-in password/i),
+      'AccountLogin123!'
+    );
+    await user.type(
+      screen.getByLabelText(/Confirm account password/i),
+      'AccountLogin123!'
+    );
+    await user.click(screen.getByRole('button', { name: /Create Account/i }));
+
+    // Proceeds to Master Password setup
+    await user.type(
+      await screen.findByLabelText(/^Master password$/i),
+      'SeparateMaster99!'
+    );
+    await user.type(
+      screen.getByLabelText(/Confirm master password/i),
+      'SeparateMaster99!'
+    );
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(
+      screen.getByRole('button', { name: /Create Master Password/i })
+    );
+
+    await screen.findByRole('heading', { name: /1\. Your Account Is Ready/i });
+    await user.click(screen.getByRole('button', { name: /Skip tutorial/i }));
+    await screen.findByRole('heading', { name: /Your Password Vault/i });
+
+    // Sign out via header Menu -> Sign Out
+    await user.click(screen.getByRole('button', { name: /Menu/i }));
+    await user.click(screen.getByRole('menuitem', { name: /Sign Out/i }));
+    await screen.findByRole('heading', { name: /VAULT/i });
+
+    // Sign back in on /login -> lands on /unlock -> unlocks with separate Master Password
+    await user.click(
+      screen.getByRole('link', { name: /I Already Have an Account/i })
+    );
+    await user.type(
+      await screen.findByLabelText(/Email address/i),
+      'grandma@example.com'
+    );
+    await user.type(
+      screen.getByLabelText(/Account password/i),
+      'AccountLogin123!'
+    );
+    await user.click(screen.getByRole('button', { name: /^Sign In$/i }));
+
+    await screen.findByRole('heading', { name: /Unlock Your Vault/i });
+    await user.type(
+      screen.getByLabelText(/^Master password$/i),
+      'SeparateMaster99!'
+    );
+    await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
+    await screen.findByRole('heading', { name: /Your Password Vault/i });
+  });
+
+  it('prevents tombstone conflicts and newer-password overwrites when Phone A deletes/edits and new Laptop B restores an encrypted backup', async () => {
+    const user = userEvent.setup();
+    const cloud = createTestCloudAdapter();
+    const masterPw = 'PhoneLaptopSync99!';
+
+    // 1. Phone A sets up vault, saves Family Bank & Grandma Email, and creates an encrypted backup
+    const { vaultKey: phoneKey, metadata } = await createVaultKeyBundle(
+      masterPw,
+      mockUser.id
+    );
+    await cloud.upsertVaultMetadata(metadata);
+
+    const idBank = crypto.randomUUID();
+    const idEmail = crypto.randomUUID();
+    const tBackup = '2026-12-01T10:00:00.000Z';
+    const tLater = '2026-12-02T12:00:00.000Z';
+
+    const bankPayload = {
+      title: 'Family Bank',
+      url: 'https://familybank.example',
+      username: 'mom@family.org',
+      password: 'BankPassV1!',
+      category: 'Banking' as const,
+      notes: 'Joint savings',
+      accessCount: 0,
+      lastAccessedAt: null,
+    };
+    const emailV1Payload = {
+      title: 'Grandma Email',
+      url: 'https://mail.example',
+      username: 'grandma@family.org',
+      password: 'EmailPassV1!',
+      category: 'Email' as const,
+      notes: 'Primary email',
+      accessCount: 0,
+      lastAccessedAt: null,
+    };
+
+    const backupBundle = await createEncryptedBackup(
+      [
+        {
+          id: idBank,
+          createdAt: tBackup,
+          updatedAt: tBackup,
+          payload: bankPayload,
+        },
+        {
+          id: idEmail,
+          createdAt: tBackup,
+          updatedAt: tBackup,
+          payload: emailV1Payload,
+        },
+      ],
+      masterPw
+    );
+    const backupJson = JSON.stringify(backupBundle);
+
+    // 2. Phone A updates Grandma Email to EmailPassV2! and deletes Family Bank (tombstone) in the cloud
+    const encEmailV2 = await encryptCredentialPayload(
+      phoneKey,
+      mockUser.id,
+      idEmail,
+      { ...emailV1Payload, password: 'EmailPassV2!' }
+    );
+    await cloud.syncUpsertEntry({
+      id: idEmail,
+      userId: mockUser.id,
+      encryptedPayload: encEmailV2.encryptedPayload,
+      encryptionNonce: encEmailV2.encryptionNonce,
+      expectedBaseVersion: 0,
+      newVersion: 2,
+      deletedAt: null,
+    });
+
+    const bankTombstone = await encryptTombstonePayload(
+      phoneKey,
+      mockUser.id,
+      idBank
+    );
+    await cloud.syncUpsertEntry({
+      id: idBank,
+      userId: mockUser.id,
+      encryptedPayload: bankTombstone.encryptedPayload,
+      encryptionNonce: bankTombstone.encryptionNonce,
+      expectedBaseVersion: 0,
+      newVersion: 2,
+      deletedAt: tLater,
+    });
+
+    // 3. Brand-new Laptop B (empty local IndexedDB!) unlocks and syncs cloud state, then restores Phone A's backup
+    await saveUserPreferences(vaultDb, {
+      ...createDefaultPreferences(mockUser.id),
+      onboardingCompleted: true,
+    });
+    renderFullApp(['/unlock'], cloud);
+
+    await user.type(
+      await screen.findByLabelText(/^Master password$/i),
+      masterPw
+    );
+    await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
+    await screen.findByRole('heading', { name: /Your Password Vault/i });
+
+    // Laptop B now has Grandma Email (newer v2) and Family Bank tombstone locally
+    await user.click(screen.getByRole('link', { name: /^Settings$/i }));
+    await user.click(
+      await screen.findByRole('link', { name: /Backup & Restore/i })
+    );
+
+    const fileInput = await screen.findByLabelText(
+      /1\. Choose your backup file/i
+    );
+    await user.upload(
+      fileInput,
+      new File([backupJson], 'phone-backup.vault.json', {
+        type: 'application/json',
+      })
+    );
+    await user.type(
+      screen.getByLabelText(/2\. Enter the Master Password/i),
+      masterPw
+    );
+    await user.click(
+      screen.getByRole('button', { name: /Restore Passwords/i })
+    );
+
+    // 1) VAULT informs the user that Family Bank was previously deleted & leaves it unchecked by default
+    await screen.findByText(/Some passwords in this backup were deleted earlier/i);
+    const familyBankBox = screen.getByRole('checkbox', {
+      name: /Restore “Family Bank”/i,
+    });
+    expect(familyBankBox).not.toBeChecked();
+
+    // Confirm WITHOUT checking Family Bank -> deleted password stays deleted, newer Grandma Email kept safe
+    await user.click(screen.getByRole('button', { name: /Confirm Restore/i }));
+    await screen.findByText(
+      /Restored 0 passwords \(1 already in your vault were skipped; 1 previously deleted stayed deleted\)/i
+    );
+
+    // 2) Now re-open and intentionally check Family Bank to bring it back safely under a fresh ID
+    await user.type(
+      screen.getByLabelText(/2\. Enter the Master Password/i),
+      masterPw
+    );
+    await user.click(
+      screen.getByRole('button', { name: /Restore Passwords/i })
+    );
+    await screen.findByText(/Some passwords in this backup were deleted earlier/i);
+    await user.click(
+      screen.getByRole('checkbox', { name: /Restore “Family Bank”/i })
+    );
+    await user.click(screen.getByRole('button', { name: /Confirm Restore/i }));
+
+    // Grandma Email is skipped (newer password preserved), Family Bank is restored with a fresh UUID
+    await screen.findByText(
+      /Restored 1 password \(1 already in your vault were skipped\)/i
+    );
+
+    // Sync status must remain clean with zero conflicts!
+    await user.click(screen.getByRole('link', { name: /My Vault/i }));
+    await screen.findByText('Family Bank');
+    await screen.findByText('Grandma Email');
+    expect(
+      screen.queryByText(/changed on two devices/i)
+    ).not.toBeInTheDocument();
+
+    // Verify in IndexedDB and Cloud that:
+    // - idBank tombstone is still deleted (never resurrected)
+    // - restored Family Bank got a fresh UUID !== idBank with Banking category & notes preserved
+    // - Grandma Email still holds newer EmailPassV2!
+    const allLocalRows = await vaultDb.vaultEntries.toArray();
+    const oldBankTombstone = allLocalRows.find((r) => r.id === idBank);
+    expect(oldBankTombstone?.deletedAt).toBe(tLater);
+
+    const activeBankRow = allLocalRows.find(
+      (r) => r.id !== idBank && r.id !== idEmail && r.deletedAt === null
+    );
+    expect(activeBankRow).toBeDefined();
+    expect(activeBankRow!.id).not.toBe(idBank);
+
+    const restoredBankDecrypted = await decryptCredentialPayload(
+      phoneKey,
+      mockUser.id,
+      activeBankRow!.id,
+      activeBankRow!.encryptedPayload,
+      activeBankRow!.encryptionNonce
+    );
+    expect(restoredBankDecrypted.title).toBe('Family Bank');
+    expect(restoredBankDecrypted.password).toBe('BankPassV1!');
+    expect(restoredBankDecrypted.category).toBe('Banking');
+    expect(restoredBankDecrypted.notes).toBe('Joint savings');
+
+    const activeEmailRow = allLocalRows.find((r) => r.id === idEmail)!;
+    const emailDecrypted = await decryptCredentialPayload(
+      phoneKey,
+      mockUser.id,
+      idEmail,
+      activeEmailRow.encryptedPayload,
+      activeEmailRow.encryptionNonce
+    );
+    expect(emailDecrypted.password).toBe('EmailPassV2!');
+
+    await waitFor(async () => {
+      const cloudEntries = await cloud.fetchAllEntries(mockUser.id);
+      expect(cloudEntries).toHaveLength(3);
+      expect(
+        cloudEntries.find((e) => e.id === idBank)?.deleted_at
+      ).toBe(tLater);
+      expect(
+        cloudEntries.find((e) => e.id === activeBankRow!.id)?.deleted_at
+      ).toBeNull();
+    });
+  });
+
+  it('prevents conflicts when Phone A deletes offline and new Laptop B restores backup offline before both sync', async () => {
+    const user = userEvent.setup();
+    const cloud = createTestCloudAdapter();
+    const masterPw = 'OfflinePhoneLaptop7!';
+
+    const { vaultKey: phoneKey, metadata } = await createVaultKeyBundle(
+      masterPw,
+      mockUser.id
+    );
+    const cloudInitMeta = await cloud.upsertVaultMetadata(metadata);
+
+    const idBank = crypto.randomUUID();
+    const tBackup = '2026-12-01T10:00:00.000Z';
+    const backupBundle = await createEncryptedBackup(
+      [
+        {
+          id: idBank,
+          createdAt: tBackup,
+          updatedAt: tBackup,
+          payload: {
+            title: 'Offline Deleted Bank',
+            url: 'https://bank.example',
+            username: 'dad@family.org',
+            password: 'OfflineBankPass1!',
+            category: 'Banking',
+            notes: 'Keep safe',
+            accessCount: 0,
+            lastAccessedAt: null,
+          },
+        },
+      ],
+      masterPw
+    );
+
+    // Phone A already deleted idBank and synced tombstone to cloud before Laptop B pulls
+    const bankTombstone = await encryptTombstonePayload(
+      phoneKey,
+      mockUser.id,
+      idBank
+    );
+    await cloud.syncUpsertEntry({
+      id: idBank,
+      userId: mockUser.id,
+      encryptedPayload: bankTombstone.encryptedPayload,
+      encryptionNonce: bankTombstone.encryptionNonce,
+      expectedBaseVersion: 0,
+      newVersion: 2,
+      deletedAt: '2026-12-03T09:00:00.000Z',
+    });
+
+    // Laptop B is offline during restore (so it has NOT pulled idBank tombstone yet!)
+    const originalOnLine = navigator.onLine;
+    Object.defineProperty(navigator, 'onLine', {
+      value: false,
+      configurable: true,
+    });
+
+    try {
+      await vaultDb.vaultMetadata.put(
+        mapRemoteMetadataToLocal(cloudInitMeta.metadata)
+      );
+      await saveUserPreferences(vaultDb, {
+        ...createDefaultPreferences(mockUser.id),
+        onboardingCompleted: true,
+      });
+
+      renderFullApp(['/unlock'], cloud);
+      await user.type(
+        await screen.findByLabelText(/^Master password$/i),
+        masterPw
+      );
+      await user.click(screen.getByRole('button', { name: /^Unlock Vault$/i }));
+      await screen.findByRole('heading', { name: /Your Password Vault/i });
+
+      await user.click(screen.getByRole('link', { name: /^Settings$/i }));
+      await user.click(
+        await screen.findByRole('link', { name: /Backup & Restore/i })
+      );
+
+      await user.upload(
+        await screen.findByLabelText(/1\. Choose your backup file/i),
+        new File([JSON.stringify(backupBundle)], 'offline-backup.vault.json', {
+          type: 'application/json',
+        })
+      );
+      await user.type(
+        screen.getByLabelText(/2\. Enter the Master Password/i),
+        masterPw
+      );
+      await user.click(
+        screen.getByRole('button', { name: /Restore Passwords/i })
+      );
+      await screen.findByText(/Restored 1 password/i);
+
+      // Reconnect Laptop B to internet and sync
+      Object.defineProperty(navigator, 'onLine', {
+        value: true,
+        configurable: true,
+      });
+      act(() => {
+        window.dispatchEvent(new Event('online'));
+      });
+
+      await waitFor(async () => {
+        const rows = await vaultDb.vaultEntries.toArray();
+        const tombstone = rows.find((r) => r.id === idBank);
+        const restored = rows.find((r) => r.id !== idBank && r.deletedAt === null);
+        expect(tombstone?.deletedAt).not.toBeNull();
+        expect(restored?.syncStatus).toBe('synced');
+        expect(rows.some((r) => r.syncStatus === 'conflict')).toBe(false);
+      });
+    } finally {
+      Object.defineProperty(navigator, 'onLine', {
+        value: originalOnLine,
+        configurable: true,
+      });
+    }
   });
 });

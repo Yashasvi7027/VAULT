@@ -9,8 +9,8 @@ import {
   Unlock,
 } from 'lucide-react';
 import { Navigate, useNavigate } from 'react-router-dom';
-import { useAuth } from '../context/AuthContext';
-import { useVault } from '../context/VaultContext';
+import { useAuth } from '../context/vaultHooks';
+import { useVault } from '../context/vaultHooks';
 import { verifyBiometricCredential } from '../lib/webauthn';
 
 export function VaultUnlockPage() {

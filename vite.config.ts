@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
 export default defineConfig({
+  base: '/VAULT/',
   plugins: [
     react(),
     tailwindcss(),
@@ -18,8 +19,8 @@ export default defineConfig({
         theme_color: '#0F2547',
         background_color: '#F8FAFC',
         display: 'standalone',
-        start_url: '/',
-        scope: '/',
+        start_url: '/VAULT/',
+        scope: '/VAULT/',
         icons: [
           {
             src: 'vault-shield.svg',
@@ -32,7 +33,8 @@ export default defineConfig({
       workbox: {
         // Cache ONLY static app-shell assets. Never cache Supabase API calls or user data.
         globPatterns: ['**/*.{js,css,html,svg,wasm,woff2}'],
-        navigateFallback: '/index.html',
+        globIgnores: ['**/404.html'],
+        navigateFallback: '/VAULT/index.html',
         navigateFallbackDenylist: [/^\/api\//],
         runtimeCaching: [
           {

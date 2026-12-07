@@ -240,3 +240,6 @@ BEGIN
   );
 END;
 $$;
+
+REVOKE ALL ON FUNCTION public.sync_upsert_vault_entry(UUID, TEXT, TEXT, INTEGER, INTEGER, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_vault_entry(UUID, TEXT, TEXT, INTEGER, INTEGER, TIMESTAMPTZ) TO authenticated;

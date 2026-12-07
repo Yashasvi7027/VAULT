@@ -7,8 +7,10 @@ import {
 } from 'react-router-dom';
 import { Layout } from './components/Layout';
 import { AccessibilityProvider } from './context/AccessibilityContext';
-import { AuthProvider, useAuth } from './context/AuthContext';
-import { VaultProvider, useVault } from './context/VaultContext';
+import { AuthProvider } from './context/AuthContext';
+import { useAuth } from './context/vaultHooks';
+import { VaultProvider } from './context/VaultContext';
+import { useVault } from './context/vaultHooks';
 import { AccountSettingsPage } from './pages/AccountSettingsPage';
 import { AddCredentialPage } from './pages/AddCredentialPage';
 import { BackupRestorePage } from './pages/BackupRestorePage';
@@ -219,7 +221,7 @@ export function VaultRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={import.meta.env.BASE_URL}>
       <AccessibilityProvider>
         <AuthProvider>
           <VaultProvider>

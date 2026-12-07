@@ -1,7 +1,7 @@
 import { BookOpen, PlayCircle, Volume2 } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { useAccessibility } from '../context/AccessibilityContext';
-import { useAuth } from '../context/AuthContext';
+import { useAccessibility } from '../context/vaultHooks';
+import { useAuth } from '../context/vaultHooks';
 import { isSpeechSynthesisSupported } from '../lib/voice';
 
 const HELP_TOPICS = [

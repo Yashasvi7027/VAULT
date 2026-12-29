@@ -1,5 +1,5 @@
 {
-  "name": "vault-password-manager",
+  "name": "vault",
   "compatibility_date": "2026-12-29",
   "observability": {
     "enabled": true,
